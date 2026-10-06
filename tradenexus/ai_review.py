@@ -15,7 +15,6 @@ from datetime import date, timedelta
 from pydantic import BaseModel, Field
 
 from .state import BotState
-from .strategies import REGISTRY
 
 MIN_AI_MULTIPLIER = 0.25
 PAUSE_DAYS = 7  # calendar days
@@ -23,8 +22,9 @@ PAUSE_DAYS = 7  # calendar days
 SYSTEM_PROMPT = """You are the risk reviewer for an automated, long-only US stock and ETF \
 trading bot that trades a paper (simulated) Alpaca account once a day near the close.
 
-The bot runs four strategies (trend following, mean reversion, breakout, and a \
-self-retraining logistic model). An ensemble weights them by recent risk-adjusted \
+The bot runs several strategies, listed with their records in the report (the \
+factory set is trend following, mean reversion, breakout, and a self-retraining \
+logistic model). An ensemble weights them by recent risk-adjusted \
 returns and benches any whose rolling Sharpe falls below a floor. Fixed circuit \
 breakers already halve exposure at a 10% drawdown, go to cash at 20%, and halve \
 exposure after a 3% daily loss.
@@ -50,6 +50,17 @@ class Review(BaseModel):
     suggestions: list[str] = Field(description="Ideas for the humans running the bot; not applied automatically")
 
 
+def make_client():
+    """Anthropic client from ANTHROPIC_API_KEY. Keys that aren't scoped to a
+    workspace also need ANTHROPIC_WORKSPACE_ID."""
+    import os
+
+    import anthropic
+
+    workspace = os.environ.get("ANTHROPIC_WORKSPACE_ID")
+    return anthropic.Anthropic(default_headers={"anthropic-workspace-id": workspace} if workspace else None)
+
+
 def run_review(client, model: str, report: dict) -> Review | None:
     """Ask Claude for a review. Returns None if the request was declined."""
     response = client.beta.messages.parse(
@@ -70,13 +81,14 @@ def run_review(client, model: str, report: dict) -> Review | None:
 def apply_review(state: BotState, review: Review, today: date) -> list[str]:
     """Fold the review into state within the guardrails. Returns what changed."""
     changes = []
+    known = {s.id for s in state.strategy_specs()}
     mult = min(1.0, max(MIN_AI_MULTIPLIER, float(review.risk_multiplier)))
     if mult != state.ai_risk_multiplier:
         changes.append(f"risk multiplier {state.ai_risk_multiplier:.2f} -> {mult:.2f}")
     state.ai_risk_multiplier = mult
     until = (today + timedelta(days=PAUSE_DAYS)).isoformat()
     for name in review.pause_strategies:
-        if name in REGISTRY:
+        if name in known:
             state.ai_paused[name] = until
             changes.append(f"paused {name} until {until}")
     # Forget pauses that have expired.

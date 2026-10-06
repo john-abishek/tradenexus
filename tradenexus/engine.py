@@ -52,7 +52,9 @@ def targets_for_day(
 
 
 def decide(bars: Bars, state: BotState, settings: Settings, equity: float) -> Decision:
-    strategies = build(state.params)
+    strategies = build(state.params, state.strategy_specs())
+    if not strategies:
+        raise RuntimeError("No strategies are enabled.")
     signals = compute_signals(bars, strategies)
     close = closes(bars)
     history = strategy_returns(signals, close)
@@ -63,7 +65,7 @@ def decide(bars: Bars, state: BotState, settings: Settings, equity: float) -> De
         last_equity=state.last_equity,
         limits=settings.risk,
         ai_multiplier=state.ai_risk_multiplier,
-        halt=settings.halt,
+        halt=settings.halt or state.halted,
     )
     targets, conviction, view, today = targets_for_day(
         signals, history, close, at, settings, th, state.active_pauses(at.date().isoformat())

@@ -1,0 +1,14 @@
+{
+  "name": "tradenexus-dashboard",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Dashboard for the TradeNexus bot: live supervision and backtests",
+  "type": "module",
+  "scripts": {
+    "start": "node start.mjs",
+    "data": "node export.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

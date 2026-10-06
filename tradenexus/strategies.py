@@ -9,6 +9,8 @@ The bot is long-only: it never shorts.
 from __future__ import annotations
 
 import itertools
+import re
+from dataclasses import asdict, dataclass, field
 from typing import ClassVar
 
 import numpy as np
@@ -18,7 +20,11 @@ from . import indicators as ind
 
 
 class Strategy:
+    # ``name`` is the strategy type. An instance built from a StrategySpec gets
+    # an instance-level ``name`` equal to the spec id, so two configured copies
+    # of one type keep separate track records.
     name: ClassVar[str]
+    title: ClassVar[str] = ""
     description: ClassVar[str]
     defaults: ClassVar[dict]
     param_grid: ClassVar[dict[str, list]]
@@ -183,11 +189,244 @@ class LearnedModel(Strategy):
         return pd.Series(out, index=bars.index)
 
 
-REGISTRY: dict[str, type[Strategy]] = {
-    cls.name: cls for cls in (TrendFollowing, MeanReversion, Breakout, LearnedModel)
-}
+class MACDTrend(Strategy):
+    name = "macd"
+    title = "MACD trend"
+    description = "Hold while the MACD line is above its signal line and price is above its long average."
+    defaults = {"fast": 12, "slow": 26, "signal": 9, "trend": 200}
+    param_grid = {"fast": [8, 12], "slow": [21, 26], "trend": [100, 200]}
+
+    def valid(self) -> bool:
+        return self.params["fast"] < self.params["slow"]
+
+    def exposure(self, bars: pd.DataFrame) -> pd.Series:
+        p, close = self.params, bars["close"]
+        macd = ind.ema(close, p["fast"]) - ind.ema(close, p["slow"])
+        signal = macd.ewm(span=p["signal"], adjust=False, min_periods=p["signal"]).mean()
+        return ((macd > signal) & (close > ind.sma(close, p["trend"]))).astype(float)
 
 
-def build(params: dict[str, dict] | None = None) -> list[Strategy]:
+class BollingerReversion(Strategy):
+    name = "bollinger"
+    title = "Bollinger reversion"
+    description = "Buy closes below the lower Bollinger band while the long-term trend is up; sell back at the middle band."
+    defaults = {"n": 20, "k": 2.0, "max_hold": 10}
+    param_grid = {"n": [10, 20], "k": [1.5, 2.0, 2.5]}
+
+    def exposure(self, bars: pd.DataFrame) -> pd.Series:
+        p = self.params
+        c = bars["close"]
+        mid = ind.sma(c, p["n"])
+        lower = (mid - p["k"] * c.rolling(p["n"], min_periods=p["n"]).std()).to_numpy()
+        mid, trend, close = mid.to_numpy(), ind.sma(c, 200).to_numpy(), c.to_numpy()
+        out = np.zeros(len(close))
+        holding, held = False, 0
+        for t in range(len(close)):
+            if np.isnan(lower[t]) or np.isnan(trend[t]):
+                continue
+            if holding:
+                held += 1
+                if close[t] >= mid[t] or held >= p["max_hold"] or close[t] < trend[t] * 0.95:
+                    holding = False
+            elif close[t] < lower[t] and close[t] > trend[t]:
+                holding, held = True, 0
+            out[t] = 1.0 if holding else 0.0
+        return pd.Series(out, index=bars.index)
+
+
+class Momentum(Strategy):
+    name = "momentum"
+    title = "Momentum"
+    description = "Hold what has risen over the past months, skipping the most recent weeks, which tend to reverse."
+    defaults = {"lookback": 126, "skip": 21, "threshold": 0.0}
+    param_grid = {"lookback": [63, 126, 252], "skip": [0, 21]}
+
+    def valid(self) -> bool:
+        return 0 <= self.params["skip"] < self.params["lookback"]
+
+    def exposure(self, bars: pd.DataFrame) -> pd.Series:
+        p, close = self.params, bars["close"]
+        past = close.shift(p["skip"]) / close.shift(p["lookback"]) - 1
+        return (past > p["threshold"]).astype(float)
+
+
+TrendFollowing.title = "Trend"
+MeanReversion.title = "Mean reversion"
+Breakout.title = "Breakout"
+LearnedModel.title = "Learned model"
+
+BUILTIN = (TrendFollowing, MeanReversion, Breakout, LearnedModel, MACDTrend, BollingerReversion, Momentum)
+
+# Every strategy type that can be configured: built-ins plus custom plugins.
+CATALOG: dict[str, type[Strategy]] = {cls.name: cls for cls in BUILTIN}
+# Older name for the catalog, kept for code that imports it.
+REGISTRY = CATALOG
+# The bot's factory strategy set, in colour-slot order.
+DEFAULT_TYPES = ("mean_reversion", "learned", "trend", "breakout")
+# The dashboard has eight validated series colours; one per strategy.
+MAX_STRATEGIES = 8
+
+ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+
+@dataclass
+class StrategySpec:
+    """One configured strategy: a type from the catalog plus its settings."""
+
+    id: str
+    type: str
+    label: str = ""
+    params: dict = field(default_factory=dict)
+    enabled: bool = True
+    # Colour slot in the dashboard (0-7). Stays with the strategy for life.
+    slot: int = -1
+
+    @property
+    def cls(self) -> type[Strategy]:
+        if self.type not in CATALOG:
+            raise ValueError(f"unknown strategy type {self.type!r}")
+        return CATALOG[self.type]
+
+    @property
+    def display(self) -> str:
+        return self.label or self.cls.title or self.type
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "StrategySpec":
+        return cls(id=d["id"], type=d["type"], label=d.get("label", ""), params=dict(d.get("params", {})),
+                   enabled=bool(d.get("enabled", True)), slot=int(d.get("slot", -1)))
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def default_specs() -> list[StrategySpec]:
+    return [StrategySpec(id=t, type=t, slot=i) for i, t in enumerate(DEFAULT_TYPES)]
+
+
+def free_slot(specs: list[StrategySpec]) -> int:
+    used = {s.slot for s in specs}
+    return next(i for i in range(MAX_STRATEGIES) if i not in used)
+
+
+def new_id(specs: list[StrategySpec], base: str) -> str:
+    base = re.sub(r"[^a-z0-9_]+", "_", base.lower()).strip("_")[:32] or "strategy"
+    if not base[0].isalpha():
+        base = "s_" + base
+    taken = {s.id for s in specs}
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}_{n}" in taken:
+        n += 1
+    return f"{base}_{n}"
+
+
+def specs_from_state(raw: list[dict] | None) -> list[StrategySpec]:
+    """Configured strategies from saved state; the factory set when none are
+    saved. Entries whose type is no longer available (a removed plugin) are
+    skipped rather than breaking the bot."""
+    if not raw:
+        return default_specs()
+    specs = [StrategySpec.from_dict(d) for d in raw if d.get("type") in CATALOG]
+    for s in specs:
+        if s.slot < 0 or sum(o.slot == s.slot for o in specs) > 1:
+            s.slot = -1
+            s.slot = free_slot(specs)
+    return specs
+
+
+def coerce_params(cls: type[Strategy], params: dict) -> dict:
+    """Check user-supplied params against the type's defaults: known keys only,
+    numbers of the right kind. Raises ValueError with a readable message."""
+    out = {}
+    for key, value in params.items():
+        if key not in cls.defaults:
+            raise ValueError(f"{cls.name} has no setting {key!r}")
+        default = cls.defaults[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{key} must be a number")
+        if isinstance(default, int) and not isinstance(default, bool):
+            if float(value) != int(value):
+                raise ValueError(f"{key} must be a whole number")
+            value = int(value)
+        else:
+            value = float(value)
+        out[key] = value
+    inst = cls(**out)
+    if not inst.valid():
+        raise ValueError(f"those settings aren't valid for {cls.title or cls.name}")
+    return out
+
+
+def make(spec: StrategySpec, tuned: dict | None = None) -> Strategy:
+    inst = spec.cls(**{**spec.params, **(tuned or {})})
+    inst.name = spec.id
+    return inst
+
+
+def build(params: dict[str, dict] | None = None, specs: list[StrategySpec] | None = None) -> list[Strategy]:
+    """Instances for every enabled spec (the factory set by default), with
+    tuned parameters from ``params`` (keyed by spec id) layered on top."""
     params = params or {}
-    return [cls(**params.get(name, {})) for name, cls in REGISTRY.items()]
+    specs = default_specs() if specs is None else specs
+    return [make(s, params.get(s.id)) for s in specs if s.enabled]
+
+
+def param_kinds(cls: type[Strategy]) -> dict[str, str]:
+    """"int" or "float" per setting, so forms know which inputs take decimals."""
+    return {k: "int" if isinstance(v, int) and not isinstance(v, bool) else "float" for k, v in cls.defaults.items()}
+
+
+def catalog_info() -> list[dict]:
+    return [
+        {
+            "type": name,
+            "title": cls.title or name,
+            "description": getattr(cls, "description", ""),
+            "defaults": cls.defaults,
+            "kinds": param_kinds(cls),
+            "grid": cls.param_grid,
+            "builtin": cls in BUILTIN,
+        }
+        for name, cls in CATALOG.items()
+    ]
+
+
+def load_plugins(folder: str) -> list[str]:
+    """Add Strategy subclasses from ``folder/*.py`` to the catalog. Files whose
+    name starts with "_" are skipped. Returns a list of problems found."""
+    import importlib.util
+    import os
+
+    problems: list[str] = []
+    if not os.path.isdir(folder):
+        return problems
+    for fname in sorted(os.listdir(folder)):
+        if not fname.endswith(".py") or fname.startswith("_"):
+            continue
+        path = os.path.join(folder, fname)
+        try:
+            spec = importlib.util.spec_from_file_location(f"tradenexus_plugin_{fname[:-3]}", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:  # a broken plugin shouldn't stop the bot
+            problems.append(f"{fname}: {exc}")
+            continue
+        found = [obj for obj in vars(module).values()
+                 if isinstance(obj, type) and issubclass(obj, Strategy) and obj is not Strategy
+                 and obj not in BUILTIN and obj.__module__ == module.__name__]
+        if not found:
+            problems.append(f"{fname}: no Strategy subclass found")
+        for cls in found:
+            name = getattr(cls, "name", None)
+            if not isinstance(name, str) or not ID_RE.match(name):
+                problems.append(f"{fname}: {cls.__name__}.name must be lowercase letters, digits or _")
+            elif name in CATALOG and CATALOG[name] in BUILTIN:
+                problems.append(f"{fname}: {name!r} clashes with a built-in strategy")
+            elif not isinstance(getattr(cls, "defaults", None), dict) or not isinstance(getattr(cls, "param_grid", None), dict):
+                problems.append(f"{fname}: {cls.__name__} needs `defaults` and `param_grid` dicts")
+            else:
+                cls.title = cls.title or name.replace("_", " ").capitalize()
+                CATALOG[name] = cls
+    return problems

@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 
-from .config import Settings
+from .config import Settings, load_dotenv
 from .data import closes, load_alpaca_bars, synthetic_bars
 from .engine import Decision, decide
 from .state import BotState, now_iso, open_store
@@ -134,7 +134,7 @@ def cmd_learn(args, settings: Settings) -> int:
     bars = _load_bars(settings)
 
     # 1. Retune strategy parameters on recent history.
-    for r in tune(bars, state.params, settings.learning):
+    for r in tune(bars, state.params, settings.learning, state.strategy_specs()):
         if r.changed:
             state.params[r.strategy] = r.best
             entry = {"date": date.today().isoformat(), "strategy": r.strategy, "params": r.best,
@@ -153,11 +153,9 @@ def cmd_learn(args, settings: Settings) -> int:
     report = {**_report(decision, state, equity), "market": _market_backdrop(bars)}
     if settings.ai_review_enabled and not args.no_ai:
         try:
-            import anthropic
+            from .ai_review import apply_review, make_client, run_review
 
-            from .ai_review import apply_review, run_review
-
-            review = run_review(anthropic.Anthropic(), settings.anthropic_model, report)
+            review = run_review(make_client(), settings.anthropic_model, report)
             if review is None:
                 print("AI review was declined; keeping previous settings.")
             else:
@@ -210,6 +208,34 @@ def cmd_resume(args, settings: Settings) -> int:
     return 0
 
 
+def cmd_serve(args, settings: Settings) -> int:
+    """Run the live service: real-time prices, supervised trading, dashboard."""
+    import os
+
+    from .live import AlpacaFeed
+    from .service import serve
+    from .strategies import load_plugins
+    from .supervisor import Supervisor
+
+    problems = load_plugins(args.plugins)
+    for p in problems:
+        print("Plugin problem:", p, file=sys.stderr)
+    broker = feed = None
+    feed_name = os.environ.get("TRADENEXUS_FEED", "iex")
+    if settings.alpaca_key:
+        from .broker import AlpacaBroker
+
+        broker = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, paper=settings.paper)
+        feed = AlpacaFeed(settings.alpaca_key, settings.alpaca_secret, feed=feed_name)
+    if not settings.paper:
+        print("LIVE TRADING is unlocked in the environment. Real money is at risk.", file=sys.stderr)
+    sup = Supervisor(settings, open_store(settings), broker=broker, feed=feed, feed_name=feed_name,
+                     data_dir=os.path.dirname(settings.state_path) or ".", echo=True)
+    sup.plugin_problems = problems
+    serve(sup, port=args.port, open_browser=not args.no_browser)
+    return 0
+
+
 def cmd_status(args, settings: Settings) -> int:
     print(json.dumps(asdict(open_store(settings).load()), indent=2, default=str))
     return 0
@@ -242,7 +268,15 @@ def main(argv=None) -> int:
     p = sub.add_parser("status", help="print the saved state")
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser("serve", help="run the live service and dashboard (real-time prices, supervised trading)")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-browser", action="store_true", help="don't open the dashboard automatically")
+    p.add_argument("--plugins", default="custom_strategies", help="folder of custom strategy files")
+    p.set_defaults(func=cmd_serve)
+
     args = parser.parse_args(argv)
+    if args.command == "serve":
+        load_dotenv(".env")
     return args.func(args, Settings.from_env())
 
 

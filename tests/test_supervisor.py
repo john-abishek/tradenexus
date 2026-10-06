@@ -1,0 +1,237 @@
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+from tradenexus.config import Settings
+from tradenexus.data import synthetic_bars
+from tradenexus.live import Quote
+from tradenexus.state import LocalStore
+from tradenexus.supervisor import Supervisor
+
+NY = ZoneInfo("America/New_York")
+SYMBOLS = ["SPY", "QQQ", "TLT", "GLD"]
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class FakeBroker:
+    def __init__(self, clock, equity=100_000.0, positions=None, is_open=True):
+        self.clock_fn, self.equity, self.is_open = clock, equity, is_open
+        self.held = dict(positions or {})
+        self.placed, self.cancelled, self.closed, self._orders = [], [], [], []
+        self.fail = False
+
+    def clock(self):
+        now = self.clock_fn().astimezone(NY)
+        close = now.replace(hour=16, minute=0, second=0, microsecond=0)
+        return {"timestamp": now, "is_open": self.is_open, "next_open": close + timedelta(hours=17, minutes=30),
+                "next_close": close}
+
+    def account_info(self):
+        if self.fail:
+            raise RuntimeError("network down")
+        return {"equity": self.equity, "last_equity": self.equity, "cash": self.equity, "buying_power": self.equity,
+                "status": "ACTIVE", "trading_blocked": False, "account_blocked": False,
+                "pattern_day_trader": False, "daytrade_count": 0}
+
+    def positions(self):
+        return [{"symbol": s, "qty": q, "avg_entry_price": 100.0, "market_value": q * 100.0, "cost_basis": q * 100.0,
+                 "unrealized_pl": 0.0, "unrealized_plpc": 0.0, "unrealized_intraday_pl": 0.0,
+                 "current_price": 100.0, "change_today": 0.0} for s, q in self.held.items()]
+
+    def orders(self, after=None, open_only=False):
+        return [o for o in self._orders if not open_only or o["status"] == "accepted"]
+
+    def cancel(self, oid):
+        self.cancelled.append(oid)
+        for o in self._orders:
+            if o["id"] == oid:
+                o["status"] = "canceled"
+
+    def place(self, order, cid):
+        self.placed.append((order, cid))
+        oid = f"o{len(self.placed)}"
+        self._orders.append({"id": oid, "client_order_id": cid, "symbol": order.symbol, "side": order.side,
+                             "qty": float(order.qty), "filled_qty": 0.0, "filled_avg_price": None, "type": "limit",
+                             "limit_price": order.limit_price, "status": "accepted",
+                             "submitted_at": self.clock_fn(), "filled_at": None, "canceled_at": None})
+        return {"id": oid, "status": "accepted"}
+
+    def close_position(self, sym):
+        self.closed.append(sym)
+
+
+class FakeFeed:
+    def __init__(self, history, clock):
+        self.history, self.clock = history, clock
+
+    def snapshots(self, symbols):
+        now = self.clock()
+        day = now.astimezone(NY).date().isoformat()
+        out = {}
+        for s in symbols:
+            last = float(self.history[s]["close"].iloc[-1])
+            out[s] = Quote(s, last * 1.01, (now - timedelta(seconds=30)).isoformat(), last, last * 1.02, day,
+                           last, last * 1.02, last * 0.99, 1e6, last)
+        return out
+
+
+@pytest.fixture
+def world(tmp_path):
+    now = datetime(2026, 10, 6, 10, 30, tzinfo=NY).astimezone(timezone.utc)  # Tuesday 10:30 New York
+    clock = Clock(now)
+    bars = synthetic_bars(SYMBOLS, days=1100, seed=5)
+    shift = pd.Timestamp("2026-10-05") - bars["SPY"].index[-1]
+    history = {s: b.set_axis(b.index + shift) for s, b in bars.items()}
+    settings = Settings(alpaca_key="k", alpaca_secret="s", universe=list(SYMBOLS),
+                        state_path=str(tmp_path / "state.json"))
+    broker = FakeBroker(clock)
+    sup = Supervisor(settings, LocalStore(settings.state_path), broker=broker, feed=FakeFeed(history, clock),
+                     load_history=lambda s, years: history, now=clock, data_dir=str(tmp_path))
+    sup.history, sup.history_day = history, "2026-10-06"
+    sup.controls = sup.controls.updated({"capital_usd": 20_000, "max_order_usd": 5_000})
+    return sup, broker, clock
+
+
+def test_watch_mode_sends_nothing(world):
+    sup, broker, _ = world
+    sup.start_trading("watch")
+    summary = sup.run_check("test")
+    assert broker.placed == []
+    assert summary["orders"] and all(o["status"] == "not sent (watch only)" for o in summary["orders"])
+    assert any("Would buy" in e["message"] for e in sup.events)
+
+
+def test_paper_mode_places_tagged_orders_within_budget(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    summary = sup.run_check("test")
+    assert broker.placed
+    assert all(cid.startswith("tnx-") for _, cid in broker.placed)
+    spend = sum(o.qty * o.limit_price for o, _ in broker.placed)
+    assert spend <= 20_000 * 1.01
+    assert all(o.qty * o.limit_price <= 5_000 * 1.01 for o, _ in broker.placed)
+    assert summary["budget"] == 20_000
+    assert set(summary["strategies"]) == {"mean_reversion", "learned", "trend", "breakout"}
+
+
+def test_next_check_cancels_the_bots_own_pending_orders_only(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    sup.run_check("first")
+    broker._orders.append({"id": "manual", "client_order_id": "my-own", "symbol": "SPY", "side": "buy", "qty": 1.0,
+                           "filled_qty": 0.0, "status": "accepted", "submitted_at": None, "filled_at": None})
+    pending = [o["id"] for o in broker._orders if o["client_order_id"].startswith("tnx-")]
+    sup.run_check("second")
+    assert set(pending) <= set(broker.cancelled) and "manual" not in broker.cancelled
+
+
+def test_halt_sells_positions(world):
+    sup, broker, _ = world
+    broker.held = {"SPY": 10, "QQQ": 5}
+    sup.start_trading("paper")
+    sup.set_halt(True)
+    sup.run_check("halt")
+    sold = {o.symbol: o.qty for o, _ in broker.placed if o.side == "sell"}
+    assert sold == {"SPY": 10, "QQQ": 5}
+    assert not any(o.side == "buy" for o, _ in broker.placed)
+
+
+def test_schedule_waits_for_open_delay_then_repeats(world):
+    sup, broker, clock = world
+    sup.controls = sup.controls.updated({"interval_minutes": 15, "open_delay_minutes": 5})
+    clock.t = datetime(2026, 10, 6, 9, 32, tzinfo=NY).astimezone(timezone.utc)
+    sup.start_trading("watch")
+    sup.tick()
+    assert sup.last_check is None  # still inside the open delay
+    clock.t = datetime(2026, 10, 6, 9, 35, 30, tzinfo=NY).astimezone(timezone.utc)
+    sup._due["clock"] = clock.t
+    sup.tick()
+    assert sup.last_check == clock.t
+    assert sup.next_check == datetime(2026, 10, 6, 9, 50, tzinfo=NY)
+    clock.t = datetime(2026, 10, 6, 15, 59, tzinfo=NY).astimezone(timezone.utc)  # inside the last 2 minutes
+    sup._due["clock"] = clock.t
+    before = sup.last_check
+    sup.tick()
+    assert sup.last_check == before
+
+
+def test_market_closed_means_no_checks(world):
+    sup, broker, clock = world
+    broker.is_open = False
+    sup.start_trading("paper")
+    sup.tick()
+    assert sup.last_check is None and broker.placed == []
+
+
+def test_repeated_failures_stop_trading(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    broker.fail = True
+    for _ in range(3):
+        sup.run_check("test")
+    assert not sup.running
+    assert any("3 checks failed" in e["message"] for e in sup.events)
+
+
+def test_close_all_only_touches_the_universe(world):
+    sup, broker, _ = world
+    broker.held = {"SPY": 3, "TSLA": 2}
+    sup.start_trading("paper")
+    out = sup.close_all()
+    assert out["closed"] == ["SPY"] and broker.closed == ["SPY"] and not sup.running
+
+
+def test_strategy_management_and_revert(world, tmp_path):
+    sup, _, _ = world
+    added = sup.add_strategy({"type": "macd", "label": "MACD fast", "params": {"fast": 8, "slow": 21}})
+    assert added["id"] == "macd_fast" and added["slot"] == 4
+    with pytest.raises(ValueError):
+        sup.add_strategy({"type": "macd", "params": {"fast": 30, "slow": 21}})
+    sup.update_strategy("trend", {"enabled": False})
+    sup.state.params["breakout"] = {"entry": 100, "exit": 20}
+    sup.update_strategy("breakout", {"params": {"entry": 30}})
+    assert "breakout" not in sup.state.params  # user edit clears tuned values
+    sup.remove_strategy("learned")
+    ids = [s["id"] for s in sup.strategies_info()["strategies"]]
+    assert ids == ["mean_reversion", "trend", "breakout", "macd_fast"]
+    summary = sup.run_check("with custom set") if sup.start_trading("watch") is None else None
+    assert "macd_fast" in summary["strategies"] and "trend" not in summary["strategies"]
+
+    sup.stop_trading()
+    out = sup.revert(strategies=True, learning=True)
+    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "learned", "trend", "breakout"]
+    sup.restore_snapshot(out["snapshot"])
+    assert "macd_fast" in [s.id for s in sup.state.strategy_specs()]
+    # Survives a reload from disk.
+    reloaded = LocalStore(sup.settings.state_path).load()
+    assert "macd_fast" in [s.id for s in reloaded.strategy_specs()]
+
+
+def test_revert_refused_while_running(world):
+    sup, _, _ = world
+    sup.start_trading("watch")
+    with pytest.raises(ValueError):
+        sup.revert()
+
+
+def test_second_learn_click_is_refused_and_not_logged(world):
+    sup, _, _ = world
+    sup.jobs["learn"] = {"status": "running"}
+    with pytest.raises(ValueError, match="already running"):
+        sup.learn_now()
+    assert not any("Learning started" in e["message"] for e in sup.events)
+
+
+def test_learn_job_updates_state(world):
+    sup, _, _ = world
+    sup._learn_job()
+    assert sup.state.last_tune

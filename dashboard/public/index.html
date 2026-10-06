@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="tnx-token" content="">
+  <title>TradeNexus</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Instrument+Serif&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="live.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true">
+    <span class="blob sage"></span><span class="blob mist"></span><span class="blob cream"></span>
+    <span class="blob sand"></span><span class="blob slate"></span><span class="blob clay"></span>
+    <span class="grain"></span>
+  </div>
+
+  <div class="app">
+    <header class="glass topbar">
+      <div class="brand">
+        <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="8" fill="#16181B"/><path d="M6.5 16.5L10.5 12.2L13.6 14.8L19.5 8.8" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="19.5" cy="8.8" r="1.6" fill="#fff"/></svg>
+        <strong>TradeNexus</strong><span class="slash">/</span><span class="crumb" id="crumb">Backtest</span>
+      </div>
+      <nav class="seg tabs" role="tablist" aria-label="Views">
+        <button role="tab" data-view="live" aria-selected="false" hidden>Live</button>
+        <button role="tab" data-view="overview" aria-selected="true">Backtest</button>
+        <button role="tab" data-view="strategies" aria-selected="false">Strategies</button>
+        <button role="tab" data-view="retuning" aria-selected="false">Retuning</button>
+        <button role="tab" data-view="journal" aria-selected="false">Journal</button>
+      </nav>
+      <div class="session">
+        <span class="muted" id="last-run"></span>
+        <span class="pill" id="mode-pill"><i class="dot"></i><span>Paper · not trading</span></span>
+        <span class="avatar" aria-label="John Abishek">JA</span>
+      </div>
+    </header>
+
+    <div id="notice" class="glass panel notice" hidden></div>
+
+    <main id="view-live" class="view" data-view="live" hidden>
+      <section class="glass panel control" id="control"><p class="sub">Connecting to the service…</p></section>
+      <section class="kpis" id="kpis"></section>
+      <section class="row lr1">
+        <article class="glass panel">
+          <div class="head"><div><h2>Watchlist &amp; positions</h2><p class="sub" id="wl-sub"></p></div></div>
+          <div class="tablewrap"><table class="table live-table" id="watchlist"></table></div>
+        </article>
+        <article class="glass panel feed-panel">
+          <div class="head"><div><h2>Activity</h2><p class="sub">Everything the bot does, newest first</p></div></div>
+          <div id="feed" class="feed" role="log" aria-live="polite"></div>
+        </article>
+      </section>
+      <section class="row lr2">
+        <article class="glass panel">
+          <div class="head"><div><h2>Strategy weights now</h2><p class="sub" id="sw-sub"></p></div></div>
+          <div id="weights-now"></div>
+        </article>
+        <article class="glass panel">
+          <div class="head"><div><h2>Orders today</h2><p class="sub" id="orders-sub"></p></div></div>
+          <div class="tablewrap"><table class="table" id="orders-table"></table></div>
+        </article>
+      </section>
+    </main>
+
+    <main id="view-overview" class="view" data-view="overview">
+      <section class="row r1">
+        <article class="glass panel equity">
+          <div class="head">
+            <div>
+              <h2>Growth of $100,000</h2>
+              <p class="sub" id="equity-sub"></p>
+            </div>
+            <div class="seg range" role="group" aria-label="Range">
+              <button data-range="252">1Y</button>
+              <button data-range="756">3Y</button>
+              <button data-range="all" aria-pressed="true">All</button>
+            </div>
+          </div>
+          <div class="headline">
+            <div>
+              <div class="figure"><span class="big" id="hl-return"></span><span class="mono strong" id="hl-value"></span></div>
+              <p class="lede" id="hl-lede"></p>
+            </div>
+            <div class="legend">
+              <span><i class="key ink"></i>Bot · ensemble</span>
+              <span><i class="key spy"></i>SPY · buy &amp; hold</span>
+            </div>
+          </div>
+          <div class="chart" id="equity-chart" tabindex="0" role="img"></div>
+        </article>
+
+        <article class="glass panel risk">
+          <div class="head">
+            <div>
+              <h2>Risk &amp; return</h2>
+              <p class="sub" id="risk-sub"></p>
+            </div>
+          </div>
+          <div class="cols"><span></span><span><i class="key ink"></i>Bot</span><span><i class="key spy"></i>SPY</span></div>
+          <div id="risk-rows"></div>
+          <div class="stats" id="risk-stats"></div>
+        </article>
+      </section>
+
+      <section class="row r2">
+        <article class="glass panel dd">
+          <div class="head"><div><h2>Drawdown from peak</h2><p class="sub">How far each curve fell below its previous high</p></div></div>
+          <div class="worst" id="dd-worst"></div>
+          <div class="chart" id="dd-chart" tabindex="0" role="img"></div>
+        </article>
+
+        <article class="glass panel mix">
+          <div class="head"><div><h2>Strategy mix</h2><p class="sub">Average ensemble weight over the test</p></div></div>
+          <div class="wbar" id="mix-bar"></div>
+          <div id="mix-rows"></div>
+        </article>
+
+        <article class="glass panel tune">
+          <div class="head">
+            <div><h2>Retuning log</h2><p class="sub" id="tune-sub"></p></div>
+            <span class="count" id="tune-count"></span>
+          </div>
+          <div class="tcols"><span>Date</span><span>Change</span><span>Tuner score</span></div>
+          <div id="tune-rows"></div>
+          <button class="more" id="tune-more" data-goto="retuning"></button>
+        </article>
+      </section>
+    </main>
+
+    <main id="view-strategies" class="view" data-view="strategies" hidden>
+      <section class="glass panel head-panel" id="strategies-head" hidden></section>
+      <section class="grid2" id="strategy-cards"></section>
+      <section class="view" id="strategies-foot"></section>
+    </main>
+
+    <main id="view-retuning" class="view" data-view="retuning" hidden>
+      <article class="glass panel">
+        <div class="head"><div><h2>Every parameter change</h2><p class="sub" id="retune-sub"></p></div></div>
+        <table class="table" id="retune-table">
+          <thead><tr><th>Date</th><th>Strategy</th><th>New parameters</th><th class="num">Score before</th><th class="num">Score after</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </article>
+    </main>
+
+    <main id="view-journal" class="view" data-view="journal" hidden>
+      <article class="glass panel empty" id="journal-empty">
+        <h2>No journal yet</h2>
+        <p>The journal fills in once the bot runs <code>trade</code> or <code>learn</code> against your paper account. Until then this dashboard only shows the backtest.</p>
+      </article>
+      <article class="glass panel" id="journal-panel" hidden>
+        <div class="head"><div><h2>Journal</h2><p class="sub">The bot's permanent record: every check, order, setting change and learning run</p></div>
+          <button class="btn ghost" id="journal-refresh">Refresh</button></div>
+        <table class="table" id="journal-table"><thead><tr><th>Time</th><th>Kind</th><th>What happened</th></tr></thead><tbody></tbody></table>
+      </article>
+    </main>
+
+    <footer class="foot">
+      <span id="foot-left"></span>
+      <span>Past performance does not predict future results</span>
+    </footer>
+  </div>
+
+  <div class="tip" id="tip" role="status" hidden></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
