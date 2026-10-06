@@ -1,0 +1,102 @@
+"""What the bot remembers between runs: tuned parameters, peak equity, AI
+review decisions, and a journal of runs and orders.
+
+Two backends: a local JSON file (default) and Supabase (when SUPABASE_URL is
+set), so scheduled runs on a fresh machine still remember everything.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+
+
+@dataclass
+class BotState:
+    params: dict[str, dict] = field(default_factory=dict)
+    peak_equity: float = 0.0
+    last_equity: float | None = None
+    ai_risk_multiplier: float = 1.0
+    ai_paused: dict[str, str] = field(default_factory=dict)  # strategy -> paused until (ISO date)
+    ai_review: dict = field(default_factory=dict)
+    last_tune: str | None = None
+    tune_history: list[dict] = field(default_factory=list)
+    last_run: str | None = None
+
+    def active_pauses(self, today: str) -> set[str]:
+        return {name for name, until in self.ai_paused.items() if until >= today}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class LocalStore:
+    def __init__(self, path: str):
+        self.path = path
+        self.journal_path = os.path.join(os.path.dirname(path) or ".", "journal.jsonl")
+
+    def load(self) -> BotState:
+        if not os.path.exists(self.path):
+            return BotState()
+        with open(self.path) as f:
+            return BotState(**json.load(f))
+
+    def save(self, state: BotState) -> None:
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(asdict(state), f, indent=2, default=str)
+        os.replace(tmp, self.path)
+
+    def journal(self, kind: str, payload: dict) -> None:
+        os.makedirs(os.path.dirname(self.journal_path) or ".", exist_ok=True)
+        with open(self.journal_path, "a") as f:
+            f.write(json.dumps({"at": now_iso(), "kind": kind, **payload}, default=str) + "\n")
+
+
+class SupabaseStore:
+    """Keeps state in the ``bot_state`` table and the journal in ``bot_journal``
+    (see supabase/migrations). Uses the REST API with the service role key."""
+
+    def __init__(self, url: str, key: str):
+        import requests
+
+        self.http = requests.Session()
+        self.http.headers.update(
+            {"apikey": key, "Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        )
+        self.base = url.rstrip("/") + "/rest/v1"
+
+    def load(self) -> BotState:
+        r = self.http.get(f"{self.base}/bot_state", params={"id": "eq.main", "select": "state"}, timeout=30)
+        r.raise_for_status()
+        rows = r.json()
+        return BotState(**rows[0]["state"]) if rows else BotState()
+
+    def save(self, state: BotState) -> None:
+        r = self.http.post(
+            f"{self.base}/bot_state",
+            headers={"Prefer": "resolution=merge-duplicates"},
+            data=json.dumps({"id": "main", "state": asdict(state), "updated_at": now_iso()}, default=str),
+            timeout=30,
+        )
+        r.raise_for_status()
+
+    def journal(self, kind: str, payload: dict) -> None:
+        r = self.http.post(
+            f"{self.base}/bot_journal",
+            data=json.dumps({"kind": kind, "payload": payload}, default=str),
+            timeout=30,
+        )
+        r.raise_for_status()
+
+
+def open_store(settings):
+    if settings.state_backend == "supabase":
+        if not (settings.supabase_url and settings.supabase_key):
+            raise RuntimeError("Supabase state needs SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY")
+        return SupabaseStore(settings.supabase_url, settings.supabase_key)
+    return LocalStore(settings.state_path)

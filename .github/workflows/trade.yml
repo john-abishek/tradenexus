@@ -1,0 +1,60 @@
+# Runs the bot on a schedule. It stays off until the repository variable
+# TRADING_ENABLED is set to "true" and the secrets below exist.
+name: Trading bot
+
+on:
+  schedule:
+    # Mon-Fri 19:40 UTC: 3:40pm New York in summer, 2:40pm in winter.
+    - cron: "40 19 * * 1-5"
+    # Tue-Sat 01:00 UTC: nightly learning after the US close.
+    - cron: "0 1 * * 2-6"
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "trade, learn, or trade --dry-run"
+        default: "trade --dry-run"
+
+concurrency:
+  group: trading-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: vars.TRADING_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      TRADENEXUS_HALT: ${{ vars.TRADENEXUS_HALT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e .
+      - name: Pick command
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          REQUESTED: ${{ inputs.command }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            cmd="$REQUESTED"
+          elif [ "$SCHEDULE" = "0 1 * * 2-6" ]; then
+            cmd="learn"
+          else
+            cmd="trade"
+          fi
+          case "$cmd" in
+            "trade"|"learn"|"trade --dry-run"|"learn --no-ai") ;;
+            *) echo "Unknown command: $cmd"; exit 1 ;;
+          esac
+          echo "cmd=$cmd" >> "$GITHUB_OUTPUT"
+      - run: python -m tradenexus $CMD
+        env:
+          CMD: ${{ steps.pick.outputs.cmd }}

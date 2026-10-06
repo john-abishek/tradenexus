@@ -1,0 +1,250 @@
+"""Command line entry point.
+
+    python -m tradenexus trade      # one trading session (run near the close)
+    python -m tradenexus learn      # nightly: retune strategies, then AI review
+    python -m tradenexus backtest   # replay history through the whole pipeline
+    python -m tradenexus status     # what the bot currently believes
+    python -m tradenexus resume     # restart after a drawdown halt
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict
+from datetime import date, datetime, timezone
+
+import pandas as pd
+
+from .config import Settings
+from .data import closes, load_alpaca_bars, synthetic_bars
+from .engine import Decision, decide
+from .state import BotState, now_iso, open_store
+
+HISTORY_YEARS = 4.0
+STALE_DAYS = 4
+
+
+def _load_bars(settings: Settings, years: float = HISTORY_YEARS):
+    return load_alpaca_bars(settings.alpaca_key, settings.alpaca_secret, settings.universe, years)
+
+
+def _check_fresh(bars) -> None:
+    last = closes(bars).index[-1]
+    age = (pd.Timestamp(date.today()) - last).days
+    if age > STALE_DAYS:
+        raise RuntimeError(f"Market data is stale (last bar {last.date()}); refusing to trade.")
+
+
+def _report(decision: Decision, state: BotState, equity: float, orders=None) -> dict:
+    hist = decision.strategy_returns.tail(63)
+    return {
+        "as_of": str(decision.as_of.date()),
+        "equity": round(equity, 2),
+        "peak_equity": round(max(state.peak_equity, equity), 2),
+        "drawdown": round(equity / max(state.peak_equity, equity) - 1, 4),
+        "risk_multiplier_now": round(decision.throttle.multiplier, 3),
+        "risk_reasons": decision.throttle.reasons,
+        "strategies": {
+            name: {
+                "weight": round(decision.ensemble.weights.get(name, 0.0), 3),
+                "sharpe_63d": round(decision.ensemble.scores.get(name, 0.0), 2),
+                "return_21d": round(float((1 + hist[name].tail(21)).prod() - 1), 4),
+                "return_63d": round(float((1 + hist[name]).prod() - 1), 4),
+                "benched": name in decision.ensemble.benched,
+                "params": state.params.get(name, "defaults"),
+                "symbols_held": int((decision.signals_today[name] > 0).sum()),
+            }
+            for name in decision.strategy_returns.columns
+        },
+        "target_weights": {k: round(v, 4) for k, v in decision.targets.sort_values(ascending=False).items()},
+        "gross_exposure": round(float(decision.targets.sum()), 3),
+        "orders": [asdict(o) for o in orders] if orders is not None else None,
+        "ai_paused": state.ai_paused,
+        "recent_tuning": state.tune_history[-5:],
+    }
+
+
+def _market_backdrop(bars) -> dict:
+    close = closes(bars)
+    out = {}
+    for sym in ("SPY", "QQQ", "TLT", "GLD"):
+        if sym in close:
+            c = close[sym].dropna()
+            out[sym] = {
+                "above_200d_avg": bool(c.iloc[-1] > c.tail(200).mean()),
+                "return_21d": round(float(c.iloc[-1] / c.iloc[-22] - 1), 4),
+                "vol_20d_annualised": round(float(c.pct_change().tail(20).std() * 252**0.5), 4),
+            }
+    return out
+
+
+def cmd_trade(args, settings: Settings) -> int:
+    from .broker import AlpacaBroker, plan_orders
+
+    if not settings.paper:
+        print("LIVE TRADING is unlocked. Real money is at risk.", file=sys.stderr)
+    store = open_store(settings)
+    state = store.load()
+    broker = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, paper=settings.paper)
+    if not broker.market_open() and not args.force:
+        print("Market is closed; nothing to do. Use --force to run anyway.")
+        return 0
+    cancelled = broker.cancel_open_orders()
+    account = broker.account()
+    bars = _load_bars(settings)
+    _check_fresh(bars)
+
+    decision = decide(bars, state, settings, account.equity)
+    prices = closes(bars).iloc[-1]
+    orders = plan_orders(decision.targets, account, prices, settings.risk.min_trade)
+
+    print(f"Equity ${account.equity:,.2f} | exposure x{decision.throttle.multiplier:.2f} "
+          f"{'; '.join(decision.throttle.reasons)}")
+    print("Strategy weights:", {k: round(v, 2) for k, v in decision.ensemble.weights.items()})
+    submitted = []
+    for o in orders:
+        if args.dry_run:
+            print(f"  [dry run] {o.side} {o.qty} {o.symbol} ({o.reason})")
+            continue
+        try:
+            oid = broker.submit(o)
+            submitted.append({**asdict(o), "id": oid})
+            print(f"  {o.side} {o.qty} {o.symbol} ({o.reason})")
+        except Exception as exc:  # one bad order shouldn't stop the rest
+            print(f"  FAILED {o.side} {o.qty} {o.symbol}: {exc}", file=sys.stderr)
+            store.journal("order_failed", {**asdict(o), "error": str(exc)})
+
+    if not args.dry_run:
+        state.peak_equity = max(state.peak_equity, account.equity)
+        state.last_equity = account.equity
+        state.last_run = now_iso()
+        store.save(state)
+        store.journal("trade", {**_report(decision, state, account.equity, orders),
+                                "submitted": submitted, "cancelled_stale_orders": cancelled})
+    return 0
+
+
+def cmd_learn(args, settings: Settings) -> int:
+    from .tuner import tune
+
+    store = open_store(settings)
+    state = store.load()
+    bars = _load_bars(settings)
+
+    # 1. Retune strategy parameters on recent history.
+    for r in tune(bars, state.params, settings.learning):
+        if r.changed:
+            state.params[r.strategy] = r.best
+            entry = {"date": date.today().isoformat(), "strategy": r.strategy, "params": r.best,
+                     "score": round(r.best_score, 3), "previous_score": round(r.current_score, 3)}
+            state.tune_history = (state.tune_history + [entry])[-50:]
+            print(f"Retuned {r.strategy}: {r.best} (score {r.current_score:.2f} -> {r.best_score:.2f})")
+    state.last_tune = now_iso()
+
+    # 2. AI review of the day.
+    equity = state.last_equity or 100_000.0
+    if settings.alpaca_key:
+        from .broker import AlpacaBroker
+
+        equity = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, settings.paper).account().equity
+    decision = decide(bars, state, settings, equity)
+    report = {**_report(decision, state, equity), "market": _market_backdrop(bars)}
+    if settings.ai_review_enabled and not args.no_ai:
+        try:
+            import anthropic
+
+            from .ai_review import apply_review, run_review
+
+            review = run_review(anthropic.Anthropic(), settings.anthropic_model, report)
+            if review is None:
+                print("AI review was declined; keeping previous settings.")
+            else:
+                changes = apply_review(state, review, date.today())
+                print("AI review:", review.summary)
+                for c in changes:
+                    print("  -", c)
+                store.journal("ai_review", {"review": review.model_dump(), "changes": changes})
+        except Exception as exc:
+            # The review is advisory; the bot keeps working without it.
+            print(f"AI review skipped: {exc}", file=sys.stderr)
+    store.save(state)
+    store.journal("learn", report)
+    return 0
+
+
+def cmd_backtest(args, settings: Settings) -> int:
+    from .backtest import run_backtest
+
+    if args.synthetic or not settings.alpaca_key:
+        if not args.synthetic:
+            print("No Alpaca keys set; using synthetic data.")
+        bars = synthetic_bars(settings.universe, days=args.days)
+    else:
+        bars = _load_bars(settings, years=args.years)
+    result = run_backtest(bars, settings, retune_every=args.retune_every or None)
+    metrics = result.metrics()
+    print(json.dumps({k: round(v, 4) for k, v in metrics.items()}, indent=2))
+    if result.tune_log:
+        print(f"{len(result.tune_log)} parameter changes during the test:")
+        for entry in result.tune_log:
+            print("  ", entry)
+    print("Average strategy weights:", result.ensemble.mean().round(2).to_dict())
+    if args.out:
+        pd.DataFrame({"bot": result.equity, "benchmark": result.benchmark}).to_csv(args.out)
+    return 0
+
+
+def cmd_resume(args, settings: Settings) -> int:
+    """After a drawdown halt, restart from the current equity as the new peak."""
+    store = open_store(settings)
+    state = store.load()
+    if state.last_equity is None:
+        print("No trading history yet; nothing to reset.")
+        return 0
+    print(f"Peak equity reset from ${state.peak_equity:,.2f} to ${state.last_equity:,.2f}.")
+    state.peak_equity = state.last_equity
+    store.save(state)
+    store.journal("resume", {"peak_equity": state.peak_equity})
+    return 0
+
+
+def cmd_status(args, settings: Settings) -> int:
+    print(json.dumps(asdict(open_store(settings).load()), indent=2, default=str))
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="tradenexus")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("trade", help="run one trading session")
+    p.add_argument("--dry-run", action="store_true", help="plan orders but don't send them")
+    p.add_argument("--force", action="store_true", help="run even if the market is closed")
+    p.set_defaults(func=cmd_trade)
+
+    p = sub.add_parser("learn", help="retune strategies and run the AI review")
+    p.add_argument("--no-ai", action="store_true")
+    p.set_defaults(func=cmd_learn)
+
+    p = sub.add_parser("backtest", help="replay history through the pipeline")
+    p.add_argument("--synthetic", action="store_true", help="use generated data instead of Alpaca")
+    p.add_argument("--years", type=float, default=6.0)
+    p.add_argument("--days", type=int, default=1500, help="days of synthetic data")
+    p.add_argument("--retune-every", type=int, default=126, help="days between retunes (0 = never)")
+    p.add_argument("--out", help="write the equity curve to this CSV")
+    p.set_defaults(func=cmd_backtest)
+
+    p = sub.add_parser("resume", help="after a drawdown halt, treat current equity as the new peak")
+    p.set_defaults(func=cmd_resume)
+
+    p = sub.add_parser("status", help="print the saved state")
+    p.set_defaults(func=cmd_status)
+
+    args = parser.parse_args(argv)
+    return args.func(args, Settings.from_env())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

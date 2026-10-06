@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tradenexus"
+version = "0.1.0"
+description = "Self-learning, self-correcting trading bot for Alpaca (paper trading by default)"
+requires-python = ">=3.11"
+dependencies = [
+    "alpaca-py>=0.40",
+    "anthropic>=1.11",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pydantic>=2.7",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+tradenexus = "tradenexus.cli:main"
+
+[tool.setuptools]
+packages = ["tradenexus"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
