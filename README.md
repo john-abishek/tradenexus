@@ -34,6 +34,13 @@ python -m tradenexus status       # what the bot remembers
 python -m tradenexus resume       # restart after a 20% drawdown halt
 ```
 
+## Backtesting on GitHub
+
+Add the repository secrets `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (your
+paper keys), then run the **Backtest** workflow from the Actions tab. The
+results appear on the run's summary page, and the equity curve is attached as
+a download. It never places orders.
+
 ## Running it on a schedule
 
 `.github/workflows/trade.yml` runs `trade` at 3:40pm New York time on weekdays
