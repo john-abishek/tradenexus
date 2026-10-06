@@ -1,0 +1,37 @@
+# Manual backtest on real Alpaca prices. Needs only the ALPACA_API_KEY and
+# ALPACA_SECRET_KEY repository secrets; it never places orders.
+name: Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "Years of history"
+        default: "6"
+      retune_every:
+        description: "Trading days between retunes (0 = never)"
+        default: "126"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+      YEARS: ${{ inputs.years }}
+      RETUNE: ${{ inputs.retune_every }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e .
+      - name: Run backtest
+        run: |
+          python -m tradenexus backtest --years "$YEARS" --retune-every "$RETUNE" --out equity.csv | tee result.txt
+          { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backtest-equity
+          path: equity.csv
