@@ -27,6 +27,7 @@ class Variant:
     settings: Settings
     universe: list[str] | None = None  # None = the configured universe
     prune: int = 0  # drop up to N symbols that lost money in training (walk-forward)
+    keep: int = 0  # keep only the N symbols that made the most in training (plus SPY)
 
 
 def _plus(specs: list[StrategySpec], *types: str, params: dict | None = None) -> list[StrategySpec]:
@@ -63,6 +64,8 @@ def variants(base: list[StrategySpec], settings: Settings) -> list[Variant]:
         Variant("Accurate mode, drop 3 worst symbols", _only("mean_reversion", "index_core"), full, prune=3),
         Variant("Accurate mode, drop 5 worst symbols", _only("mean_reversion", "index_core"), full, prune=5),
         Variant("Accurate mode, drop every losing symbol", _only("mean_reversion", "index_core"), full, prune=99),
+        Variant("Accurate mode, keep 10 best symbols", _only("mean_reversion", "index_core"), full, keep=10),
+        Variant("Accurate mode, keep 5 best symbols", _only("mean_reversion", "index_core"), full, keep=5),
         Variant("Mean reversion only, full sizing", _only("mean_reversion"), full),
         Variant("Dip rotation only, ETF universe, full sizing", _only("dip_rotation"), etfs_full, list(ETF_UNIVERSE)),
         Variant("Dip rotation + mean reversion, full sizing", _only("dip_rotation", "mean_reversion"), full),
@@ -113,7 +116,7 @@ def compare(load_bars, settings: Settings, base_specs: list[StrategySpec] | None
         if only and v.name not in only:
             continue
         progress(f"Testing: {v.name}...")
-        rep = walk_forward_test(bars_for(v.universe), v.settings, v.specs, folds=folds, test_days=test_days, prune=v.prune)
+        rep = walk_forward_test(bars_for(v.universe), v.settings, v.specs, folds=folds, test_days=test_days, prune=v.prune, keep=v.keep)
         sm = rep["summary"]
         p = sm["out_of_sample"]["predictions"]
         rows.append({

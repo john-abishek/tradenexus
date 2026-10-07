@@ -243,12 +243,14 @@ def symbol_contributions(res, close: pd.DataFrame) -> pd.Series:
 
 
 def holdout_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, holdout_days: int = 252,
-                 warmup: int = 300, prune: int = 0) -> dict:
+                 warmup: int = 300, prune: int = 0, keep: int = 0) -> dict:
     """Tune on data before the cutoff, freeze, and test on the rest.
 
     ``prune`` drops up to that many symbols that lost the bot money in the
     training period (never SPY, the benchmark) before the unseen period runs.
-    The choice uses training data only, so the test stays honest."""
+    ``keep`` instead keeps only the that-many symbols that made the bot the
+    most in training (plus SPY). The choice uses training data only, so the
+    test stays honest."""
     close = closes(bars)
     dates = close.index
     if len(dates) < warmup + holdout_days + 300:
@@ -267,6 +269,10 @@ def holdout_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, h
     if prune:
         losers = [s for s, v in is_contrib.items() if v < 0 and s != "SPY"]
         dropped = losers[:prune]
+    if keep:
+        best = [s for s in is_contrib.sort_values(ascending=False).index if s != "SPY"][:keep]
+        dropped = [s for s in bars if s not in best and s != "SPY"]
+    if dropped:
         bars = {s: b for s, b in bars.items() if s not in dropped}
         close = closes(bars)
     oos_res = run_backtest(bars, settings, params=params, specs=specs, start_after=cut_i - 1)
@@ -309,7 +315,7 @@ def _mean(values):
     return float(np.mean(vals)) if vals else None
 
 
-def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, folds: int = 3, prune: int = 0,
+def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, folds: int = 3, prune: int = 0, keep: int = 0,
                       test_days: int = 252) -> dict:
     """Several holdout tests, one per year, each trained only on data before
     that year. Consistency across years matters more than any single year."""
@@ -320,7 +326,7 @@ def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec],
         end_i = len(dates) - k * test_days
         fold_bars = truncate(bars, dates[end_i - 1])
         try:
-            reports.append(holdout_test(fold_bars, settings, specs, holdout_days=test_days, prune=prune))
+            reports.append(holdout_test(fold_bars, settings, specs, holdout_days=test_days, prune=prune, keep=keep))
         except ValueError:
             break  # not enough history for an older fold
     if not reports:
