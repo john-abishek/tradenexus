@@ -77,8 +77,45 @@ It reads `.env` itself. Trading is always **stopped** when it starts.
   `custom_strategies/` (see `_template.py`). *Backtest this set* replays
   history with exactly the strategies you've configured.
 
+- **Health watchdog**: every 30 seconds it checks that prices, the account
+  and the trading loop are alive, and flags drawdowns, day losses, rejected or
+  stuck orders, stale quotes, an over-budget bot and failed jobs. Problems show
+  in the control bar and the activity log, and clear themselves when fixed.
+- **Day by day**: the Live tab lists the account's equity, profit or loss and
+  the bot's orders and fills for each of the last 30 trading days.
+
 The API binds to 127.0.0.1 and needs a per-session token that only the
-dashboard page carries, so other websites can't drive it. Keep the PC awake
+dashboard page carries, so other websites can't drive it.
+
+## How accurate is it?
+
+```powershell
+python -m tradenexus accuracy        # 3 unseen years, each trained only on earlier data
+python -m tradenexus experiment      # compare candidate improvements on the same years
+```
+
+Or use the **Accuracy** tab. The test freezes the bot's settings at a cutoff
+and runs it over the following year, which it has never seen, for each of the
+last few years. It reports returns and Sharpe next to *prediction* accuracy:
+how often the stocks it wanted to own went up the next day (and week) compared
+with how often any stock went up, its ranking skill (IC), how each strategy
+did, and a day-by-day breakdown. Every live check, in watch or paper mode, also
+records the bot's predictions, which are scored once the next closes are known.
+That is the real test, and it appears in the same tab.
+
+## Overseeing it
+
+```powershell
+python -m tradenexus oversee          # health report from the running service
+python -m tradenexus oversee --watch  # follow events and health changes
+```
+
+It only reads; it can't start, stop or change the bot.
+
+## Running it in the cloud
+
+See [docs/CLOUD.md](docs/CLOUD.md). The same service runs in Docker on Fly.io,
+Railway, Render or a VPS, with a password sign-in instead of the local token. Keep the PC awake
 and the service running during market hours; if it stops, nothing trades.
 Don't run the GitHub Actions schedule at the same time, or two bots will trade
 one account.
@@ -118,7 +155,11 @@ run.
 | `tradenexus/strategies.py` | Strategy catalog, configured strategies, custom plugins |
 | `tradenexus/live.py` | Real-time prices, today's live bar, live order sizing |
 | `tradenexus/supervisor.py` | The live loop: schedule, checks, orders, learning, revert |
-| `tradenexus/service.py` | Local web server: dashboard + control API |
+| `tradenexus/service.py` | Web server: dashboard + control API (local token or password sign-in) |
+| `tradenexus/accuracy.py` | Holdout and walk-forward accuracy tests, live prediction scoring |
+| `tradenexus/experiments.py` | Compare candidate improvements on the same unseen years |
+| `tradenexus/oversee.py` | Read-only health report from a running service |
+| `Dockerfile`, `docker-compose.yml` | Cloud deployment (see docs/CLOUD.md) |
 | `dashboard/` | The dashboard (`npm start`) |
 | `custom_strategies/` | Your own strategies (copy `_template.py`) |
 | `tradenexus/learner.py` | Strategy track records, ensemble weights, benching |

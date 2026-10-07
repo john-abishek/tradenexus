@@ -187,16 +187,27 @@ function renderControl() {
       btn('Run a backtest…', runBacktest, 'item', { disabled: busy('backtest') || !S.service.keys }),
       btn('Restore a snapshot…', restore, 'item'),
       btn('Revert to the original bot…', revert, 'item', { disabled: t.running, title: t.running ? 'Stop the bot first' : null }),
-      btn('Close all positions…', closeAll, 'item danger-text', { disabled: !S.service.keys })));
+      btn('Close all positions…', closeAll, 'item danger-text', { disabled: !S.service.keys }),
+      document.querySelector('meta[name="tnx-auth"]')?.content === 'password'
+        ? btn('Sign out', async () => { await fetch('/logout', { method: 'POST' }); location.href = '/login'; }, 'item') : null));
   more.addEventListener('click', (e) => { if (e.target.closest('.menu-list button')) more.open = false; });
 
+  // Watchdog: worst problems first, always with words (never colour alone).
+  const h = S.health || { level: 'ok', issues: [] };
+  const problems = h.issues.filter((i) => i.level !== 'info');
+  const healthChip = h.level === 'ok' ? statusChip('good', 'Healthy')
+    : statusChip(h.level === 'critical' ? 'critical' : 'warning',
+      `${problems.length} ${h.level === 'critical' ? 'problem' : 'warning'}${problems.length === 1 ? '' : 's'}`);
+  healthChip.title = h.issues.map((i) => `${i.level}: ${i.message}`).join('\n') || 'No problems found';
+
   const left = el('div', { class: 'ctl-status' },
-    el('div', { class: 'ctl-line' }, chip,
+    el('div', { class: 'ctl-line' }, chip, healthChip,
       t.halted ? statusChip('serious', 'Halt on · going to cash') : null,
       S.service.paper ? null : statusChip('critical', 'Live money unlocked')),
     el('div', { class: 'ctl-sub' }, el('span', { id: 'ctl-market', text: marketLine() }), t.running ? el('span', { id: 'ctl-next', text: nextLine() }) : null,
-      t.last_check ? el('span', { text: `Last check ${ago(t.last_check)}` }) : null,
-      t.failures ? el('span', { class: 'warn-text', text: `${t.failures} failed check(s)` }) : null));
+      t.last_check ? el('span', { text: `Last check ${ago(t.last_check)}` }) : null),
+    problems.length ? el('ul', { class: 'issues' }, problems.slice(0, 3).map((i) =>
+      el('li', { class: i.level === 'critical' ? 'danger-text' : 'warn-text', text: i.message }))) : null);
   const right = el('div', { class: 'ctl-actions' },
     t.running
       ? [btn('Check now', () => act(() => api('trading/check', { method: 'POST', body: {} }), 'Checking now'), 'ghost', { disabled: !S.market.is_open }),
@@ -306,8 +317,38 @@ function renderOrders() {
       el('td', { class: 'sub', text: o.bot ? 'bot' : 'manual' })))));
 }
 
+// ---------- day by day (account) ----------
+let dailyAt = 0;
+async function loadDaily(force = false) {
+  if (!S?.service.keys || (!force && Date.now() - dailyAt < 60_000)) return;
+  dailyAt = Date.now();
+  try {
+    const { days } = await api('daily?days=30');
+    const cls = (v) => (v > 0 ? 'up' : v < 0 ? 'down' : '');
+    const traded = days.filter((d) => d.orders);
+    $('#daily-sub').textContent = days.length
+      ? `Last ${days.length} trading days from Alpaca · the bot traded on ${traded.length} of them`
+      : 'No account history yet';
+    $('#daily-table').replaceChildren(
+      el('thead', {}, el('tr', {}, ['Day', 'Equity', 'Profit / loss', 'Change', 'Bot orders', 'Filled', 'Bought', 'Sold']
+        .map((h, i) => el('th', { class: i ? 'num' : '', text: h })))),
+      el('tbody', {}, days.map((d) => el('tr', {},
+        el('td', { class: 'mono', text: d.date }),
+        el('td', { class: 'num', text: money(d.equity) }),
+        el('td', { class: `num ${cls(d.profit_loss)}`, text: signedMoney(d.profit_loss) }),
+        el('td', { class: `num ${cls(d.profit_loss_pct)}`, text: pct(d.profit_loss_pct, 2, true) }),
+        el('td', { class: 'num', text: d.orders ? String(d.orders) : '' }),
+        el('td', { class: 'num', text: d.orders ? String(d.filled) : '' }),
+        el('td', { class: 'num', text: d.bought ? money(d.bought) : '' }),
+        el('td', { class: 'num', text: d.sold ? money(d.sold) : '' })))));
+  } catch (e) {
+    $('#daily-sub').textContent = `Couldn't load daily history: ${e.message}`;
+  }
+}
+
 function render() {
   if (!S) return;
+  loadDaily();
   renderControl();
   renderKpis();
   renderWatchlist();
@@ -337,7 +378,8 @@ async function pollEvents() {
       lastEvent = events.at(-1).id;
       feedItems.unshift(...events.reverse());
       renderFeed();
-      if (events.some((e) => ['control', 'fill', 'order', 'learn', 'backtest', 'strategy', 'check'].includes(e.kind))) refresh();
+      if (events.some((e) => ['control', 'fill', 'order', 'learn', 'backtest', 'strategy', 'check', 'watchdog'].includes(e.kind))) refresh();
+      if (events.some((e) => e.kind === 'fill')) loadDaily(true);
     }
   } catch { /* status poll reports outages */ }
 }

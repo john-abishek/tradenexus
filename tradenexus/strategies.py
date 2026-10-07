@@ -189,6 +189,110 @@ class LearnedModel(Strategy):
         return pd.Series(out, index=bars.index)
 
 
+def _pooled_features(close: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Features for every symbol and day (dates x symbols), all causal:
+    momentum, short-term reversal, trend distance, volatility, the symbol's
+    rank against the rest of the universe, and the market backdrop."""
+    ret = close.pct_change()
+    f = {
+        "ret_1": ret,
+        "ret_5": close.pct_change(5),
+        "ret_20": close.pct_change(20),
+        "ret_60": close.pct_change(60),
+        "ret_120": close.pct_change(120),
+        "rsi_2": close.apply(lambda c: ind.rsi(c, 2)) / 100 - 0.5,
+        "rsi_14": close.apply(lambda c: ind.rsi(c, 14)) / 100 - 0.5,
+        "dist_sma20": close / close.rolling(20, min_periods=20).mean() - 1,
+        "dist_sma50": close / close.rolling(50, min_periods=50).mean() - 1,
+        "dist_sma200": close / close.rolling(200, min_periods=200).mean() - 1,
+        "vol_20": ret.rolling(20, min_periods=20).std() * np.sqrt(ind.TRADING_DAYS),
+        "vol_ratio": ret.rolling(10, min_periods=10).std() / ret.rolling(60, min_periods=60).std() - 1,
+    }
+    if close.shape[1] >= 3:
+        for k in ("ret_5", "ret_20", "ret_60", "dist_sma50", "rsi_2"):
+            f[k + "_rank"] = f[k].rank(axis=1, pct=True) - 0.5
+    # Market backdrop: SPY if it's in the universe, else an equal-weight index.
+    mkt = close["SPY"] if "SPY" in close else (1 + ret.mean(axis=1).fillna(0)).cumprod()
+    backdrop = {
+        "mkt_ret20": mkt.pct_change(20),
+        "mkt_dist200": mkt / mkt.rolling(200, min_periods=200).mean() - 1,
+        "mkt_vol20": mkt.pct_change().rolling(20, min_periods=20).std() * np.sqrt(ind.TRADING_DAYS),
+    }
+    for name, s in backdrop.items():
+        f[name] = pd.DataFrame({c: s for c in close.columns}, index=close.index)
+    return f
+
+
+class PooledModel(Strategy):
+    """One model for the whole universe.
+
+    Every ``retrain_every`` days it refits a logistic regression on the last
+    ``train_window`` days of every symbol at once (about 20x the data the
+    per-symbol model gets), predicting whether each symbol rises over the next
+    ``horizon`` days. Labels are only used once they are known.
+    """
+
+    name = "pooled"
+    title = "Cross-sectional model"
+    description = ("One model trained on every symbol together, using momentum, dips, trend, volatility, "
+                   "relative strength and the market backdrop to predict the next week's direction.")
+    # relative = 1 predicts "beats the median symbol" instead of "goes up",
+    # which takes the market's drift out of the label.
+    defaults = {"train_window": 756, "retrain_every": 21, "horizon": 5, "threshold": 0.55, "l2": 0.01, "relative": 0}
+    param_grid = {"threshold": [0.52, 0.55, 0.58], "l2": [0.01, 0.1]}
+
+    def exposure(self, bars: pd.DataFrame) -> pd.Series:
+        return self.exposure_all({"_": bars})["_"]
+
+    def exposure_all(self, bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
+        p = self.params
+        close = pd.DataFrame({s: b["close"] for s, b in bars.items()}).sort_index()
+        feats = _pooled_features(close)
+        future = close.shift(-p["horizon"])
+        if p["relative"] and close.shape[1] >= 3:
+            fwd = future / close - 1
+            label = fwd.gt(fwd.median(axis=1), axis=0).astype(float).where(fwd.notna())
+        else:
+            label = (future > close).astype(float).where(future.notna() & close.notna())
+        x_all = np.stack([feats[n].to_numpy(dtype=float) for n in feats], axis=-1)  # T x N x F
+        y_all = label.to_numpy(dtype=float)
+        n_days, n_sym, n_feat = x_all.shape
+        out = np.zeros((n_days, n_sym))
+        w = mu = sd = None
+        min_rows = 200
+        for t in range(n_days):
+            if t % p["retrain_every"] == 0:
+                end = t - p["horizon"]  # last day whose label is known at t
+                start = max(0, end - p["train_window"] + 1)
+                if end >= start + 125:
+                    xs = x_all[start:end + 1].reshape(-1, n_feat)
+                    ys = y_all[start:end + 1].reshape(-1)
+                    ok = ~np.isnan(xs).any(axis=1) & ~np.isnan(ys)
+                    if ok.sum() >= min_rows:
+                        xs, ys = xs[ok], ys[ok]
+                        mu, sd = xs.mean(axis=0), xs.std(axis=0) + 1e-9
+                        w = _fit_logistic(np.c_[np.ones(len(xs)), (xs - mu) / sd], ys, p["l2"])
+            if w is None:
+                continue
+            xt = x_all[t]
+            ok = ~np.isnan(xt).any(axis=1)
+            z = np.c_[np.ones(n_sym), (np.nan_to_num(xt) - mu) / sd] @ w
+            prob = 1 / (1 + np.exp(-np.clip(z, -30, 30)))
+            expo = np.where(prob >= p["threshold"], np.clip((prob - p["threshold"]) / 0.05 + 0.5, 0, 1), 0.0)
+            out[t] = np.where(ok, expo, 0.0)
+        return pd.DataFrame(out, index=close.index, columns=close.columns)
+
+
+def exposures(strategy: "Strategy", bars: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """A strategy's exposure for every symbol (dates x symbols). Strategies
+    that look across the whole universe implement ``exposure_all``."""
+    if hasattr(strategy, "exposure_all"):
+        df = strategy.exposure_all(bars)
+    else:
+        df = pd.DataFrame({sym: strategy.exposure(b) for sym, b in bars.items()})
+    return df.sort_index().fillna(0.0)
+
+
 class MACDTrend(Strategy):
     name = "macd"
     title = "MACD trend"
@@ -255,7 +359,7 @@ MeanReversion.title = "Mean reversion"
 Breakout.title = "Breakout"
 LearnedModel.title = "Learned model"
 
-BUILTIN = (TrendFollowing, MeanReversion, Breakout, LearnedModel, MACDTrend, BollingerReversion, Momentum)
+BUILTIN = (TrendFollowing, MeanReversion, Breakout, LearnedModel, MACDTrend, BollingerReversion, Momentum, PooledModel)
 
 # Every strategy type that can be configured: built-ins plus custom plugins.
 CATALOG: dict[str, type[Strategy]] = {cls.name: cls for cls in BUILTIN}

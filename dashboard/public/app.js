@@ -1,6 +1,7 @@
 // TradeNexus dashboard shell: tabs, the backtest view and the journal. With
 // the live service running (python -m tradenexus serve) it also hosts the Live
 // and Strategies views; opened from the static server it shows the backtest only.
+import { initAccuracy, loadAccuracy } from './accuracy.js';
 import { api, live } from './api.js';
 import { initLive } from './live.js';
 import { initStrategies } from './strategies.js';
@@ -330,10 +331,11 @@ function renderStrategies() {
 }
 
 function setView(view) {
-  if (!document.querySelector(`main[data-view="${view}"]`) || (view === 'live' && !live)) view = live ? 'live' : 'overview';
+  if (!document.querySelector(`main[data-view="${view}"]`) || ((view === 'live' || view === 'accuracy') && !live)) view = live ? 'live' : 'overview';
   for (const m of $$('main.view')) m.hidden = m.dataset.view !== view;
   for (const b of $$('.tabs button')) b.setAttribute('aria-selected', String(b.dataset.view === view));
-  $('#crumb').textContent = { live: 'Live', overview: 'Backtest', strategies: 'Strategies', retuning: 'Retuning', journal: 'Journal' }[view];
+  $('#crumb').textContent = { live: 'Live', overview: 'Backtest', strategies: 'Strategies', accuracy: 'Accuracy', retuning: 'Retuning', journal: 'Journal' }[view];
+  if (view === 'accuracy' && live) loadAccuracy();
   $('#notice').hidden = !(view === 'overview' && !D && backtestLoaded);
   hideTip();
   if (view === 'overview' && D) { renderEquity(); renderDrawdown(); backtestFooter(); }
@@ -444,9 +446,11 @@ async function main() {
 
   if (live) {
     $('.tabs [data-view="live"]').hidden = false;
+    $('.tabs [data-view="accuracy"]').hidden = false;
     $('#strategies-head').hidden = false;
     initLive();
     initStrategies();
+    initAccuracy();
     let lastBacktest = null;
     document.addEventListener('tnx:status', (e) => {
       updatePill(e.detail);

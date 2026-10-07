@@ -35,6 +35,21 @@ def latest_vols(close: pd.DataFrame, at=None) -> pd.Series:
     return vols.loc[:at].iloc[-1] if at is not None else vols.iloc[-1]
 
 
+def with_regime(th: Throttle, close: pd.DataFrame, at: pd.Timestamp, limits) -> Throttle:
+    """Apply the market regime filter: less exposure while SPY (or, without
+    SPY, the equal-weight universe) is below its 200-day average."""
+    cut = getattr(limits, "regime_cut", 1.0)
+    if cut >= 1.0 or th.multiplier == 0:
+        return th
+    if "SPY" in close:
+        mkt = close["SPY"].loc[:at].dropna()
+    else:
+        mkt = (1 + close.loc[:at].pct_change().mean(axis=1).fillna(0)).cumprod()
+    if len(mkt) < 200 or mkt.iloc[-1] >= mkt.tail(200).mean():
+        return th
+    return Throttle(th.multiplier * cut, th.reasons + [f"market below its 200-day average: exposure x{cut:g}"])
+
+
 def targets_for_day(
     signals: Signals,
     history: pd.DataFrame,
@@ -67,6 +82,7 @@ def decide(bars: Bars, state: BotState, settings: Settings, equity: float) -> De
         ai_multiplier=state.ai_risk_multiplier,
         halt=settings.halt or state.halted,
     )
+    th = with_regime(th, close, at, settings.risk)
     targets, conviction, view, today = targets_for_day(
         signals, history, close, at, settings, th, state.active_pauses(at.date().isoformat())
     )

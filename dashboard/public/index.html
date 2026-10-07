@@ -29,6 +29,7 @@
         <button role="tab" data-view="live" aria-selected="false" hidden>Live</button>
         <button role="tab" data-view="overview" aria-selected="true">Backtest</button>
         <button role="tab" data-view="strategies" aria-selected="false">Strategies</button>
+        <button role="tab" data-view="accuracy" aria-selected="false" hidden>Accuracy</button>
         <button role="tab" data-view="retuning" aria-selected="false">Retuning</button>
         <button role="tab" data-view="journal" aria-selected="false">Journal</button>
       </nav>
@@ -64,6 +65,15 @@
           <div class="tablewrap"><table class="table" id="orders-table"></table></div>
         </article>
       </section>
+      <article class="glass panel">
+        <div class="head"><div><h2>Day by day</h2><p class="sub" id="daily-sub">Account results per trading day</p></div></div>
+        <div class="tablewrap daily"><table class="table live-table" id="daily-table"></table></div>
+      </article>
+    </main>
+
+    <main id="view-accuracy" class="view" data-view="accuracy" hidden>
+      <section class="glass panel head-panel" id="accuracy-head"><p class="sub">Loading…</p></section>
+      <div class="view" id="accuracy-body"></div>
     </main>
 
     <main id="view-overview" class="view" data-view="overview">

@@ -39,6 +39,9 @@ class RiskLimits:
     drawdown_halt: float = 0.20
     # A one-day loss larger than this halves exposure for the next session.
     daily_loss_limit: float = 0.03
+    # Market regime filter: when SPY closes below its 200-day average, scale
+    # exposure by regime_cut (0.5 = half). Off when regime_cut is 1.0.
+    regime_cut: float = 1.0
 
 
 @dataclass
@@ -165,7 +168,11 @@ def load_dotenv(path: str = ".env") -> list[str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            key, value = key.strip(), value.strip().strip("'\"")
+            key, value = key.strip(), value.strip()
+            if value[:1] in ("'", '"') and value[-1:] == value[:1] and len(value) > 1:
+                value = value[1:-1]
+            else:
+                value = value.split(" #", 1)[0].split("\t#", 1)[0].strip()
             if value and key not in os.environ:
                 os.environ[key] = value
                 loaded.append(key)

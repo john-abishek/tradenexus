@@ -68,6 +68,10 @@ class FakeBroker:
     def close_position(self, sym):
         self.closed.append(sym)
 
+    def portfolio_history(self, days=30):
+        return [{"date": "2026-10-05", "equity": 100_000.0, "profit_loss": 0.0, "profit_loss_pct": 0.0},
+                {"date": "2026-10-06", "equity": 100_250.0, "profit_loss": 250.0, "profit_loss_pct": 0.0025}]
+
 
 class FakeFeed:
     def __init__(self, history, clock):
@@ -235,3 +239,76 @@ def test_learn_job_updates_state(world):
     sup, _, _ = world
     sup._learn_job()
     assert sup.state.last_tune
+
+
+def codes(sup):
+    return {i["code"]: i["level"] for i in sup.health()["issues"]}
+
+
+def test_watchdog_reports_problems(world):
+    sup, broker, clock = world
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup._refresh_account(15)
+    assert sup.health()["level"] == "ok"
+    sup.start_trading("watch")
+    assert codes(sup)["watch_only"] == "info"
+    sup.set_halt(True)
+    sup.failures = 2
+    c = codes(sup)
+    assert c["halted"] == "warning" and c["check_failed"] == "critical"
+    assert sup.health()["level"] == "critical"
+
+
+def test_watchdog_notices_stalled_checks_and_stuck_orders(world):
+    sup, broker, clock = world
+    sup.start_trading("paper")
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup.run_check("first")
+    clock.t = clock.t + timedelta(minutes=50)  # no check for 50 minutes while open
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup._refresh_account(15)
+    c = codes(sup)
+    assert c["checks_stalled"] == "critical"
+    assert c["unfilled"] == "warning"  # the first check's orders are still open
+
+
+def test_watchdog_logs_new_and_resolved_issues(world):
+    sup, _, _ = world
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup._refresh_account(15)
+    sup.failures = 1
+    sup._watchdog()
+    sup.failures = 0
+    sup._watchdog()
+    msgs = [e["message"] for e in sup.events if e["kind"] == "watchdog"]
+    assert any("check(s) in a row failed" in m for m in msgs)
+    assert any("resolved" in m for m in msgs)
+
+
+def test_checks_record_predictions(world):
+    sup, _, _ = world
+    sup.start_trading("watch")
+    sup.run_check("test")
+    day = sup.ny_now().date().isoformat()
+    snap = sup.predictions.days[day]
+    assert snap["mode"] == "watch" and set(snap["symbols"]) == set(SYMBOLS)
+    assert all(v["price"] > 0 for v in snap["symbols"].values())
+
+
+def test_daily_stats_combine_equity_and_bot_orders(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    sup.run_check("test")
+    broker._orders[0]["status"] = "filled"
+    broker._orders[0]["filled_qty"] = broker._orders[0]["qty"]
+    broker._orders[0]["filled_avg_price"] = 100.0
+    days = sup.daily_stats(30)["days"]
+    assert [d["date"] for d in days] == ["2026-10-06", "2026-10-05"]
+    today = days[0]
+    assert today["profit_loss"] == 250.0
+    assert today["orders"] == len(broker.placed) and today["filled"] == 1
+    assert today["bought"] + today["sold"] == broker._orders[0]["qty"] * 100.0

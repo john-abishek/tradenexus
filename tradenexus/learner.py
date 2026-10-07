@@ -20,10 +20,9 @@ Signals = dict[str, pd.DataFrame]  # strategy name -> (dates x symbols) exposure
 
 
 def compute_signals(bars: dict[str, pd.DataFrame], strategies) -> Signals:
-    return {
-        s.name: pd.DataFrame({sym: s.exposure(b) for sym, b in bars.items()}).sort_index().fillna(0.0)
-        for s in strategies
-    }
+    from .strategies import exposures
+
+    return {s.name: exposures(s, bars) for s in strategies}
 
 
 def strategy_returns(signals: Signals, closes: pd.DataFrame) -> pd.DataFrame:

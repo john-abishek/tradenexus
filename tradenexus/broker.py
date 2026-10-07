@@ -159,3 +159,22 @@ class AlpacaBroker:
 
     def close_position(self, symbol: str) -> None:
         self.client.close_position(symbol)
+
+    def portfolio_history(self, days: int = 30) -> list[dict]:
+        """End-of-day equity and profit/loss for the account, oldest first."""
+        from datetime import datetime, timezone
+
+        import pandas as pd
+        from alpaca.trading.requests import GetPortfolioHistoryRequest
+
+        period = "1M" if days <= 31 else "3M" if days <= 93 else "1A"
+        h = self.client.get_portfolio_history(GetPortfolioHistoryRequest(period=period, timeframe="1D"))
+        out = []
+        for ts, eq, pl, plp in zip(h.timestamp or [], h.equity or [], h.profit_loss or [], h.profit_loss_pct or []):
+            if eq is None:
+                continue
+            day = pd.Timestamp(datetime.fromtimestamp(ts, tz=timezone.utc)).tz_convert("America/New_York").date()
+            out.append({"date": day.isoformat(), "equity": float(eq),
+                        "profit_loss": float(pl) if pl is not None else None,
+                        "profit_loss_pct": float(plp) if plp is not None else None})
+        return out[-days:]

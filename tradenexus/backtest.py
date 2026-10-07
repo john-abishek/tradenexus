@@ -12,7 +12,7 @@ import pandas as pd
 from . import indicators as ind
 from .config import Settings
 from .data import Bars, closes, truncate
-from .engine import targets_for_day
+from .engine import targets_for_day, with_regime
 from .learner import compute_signals, strategy_returns
 from .risk import throttle
 from .strategies import StrategySpec, build
@@ -28,6 +28,10 @@ class BacktestResult:
     ensemble: pd.DataFrame
     benchmark: pd.Series
     tune_log: list[dict] = field(default_factory=list)
+    # Blended conviction per symbol each day (0..1), before sizing; and each
+    # strategy's own exposure. Used to measure prediction accuracy.
+    conviction: pd.DataFrame | None = None
+    signals: dict | None = None
 
     def metrics(self) -> dict[str, float]:
         def stats(eq: pd.Series) -> dict[str, float]:
@@ -125,10 +129,11 @@ def run_backtest(
     peak = 1.0
     last_equity = None
     prev_w = pd.Series(0.0, index=close.columns)
-    eq_path, w_path, ens_path = [], [], []
+    eq_path, w_path, ens_path, conv_path = [], [], [], []
     for i, d in enumerate(dates[:-1]):
-        th = throttle(equity, peak, last_equity, settings.risk)
-        w, _, view, _ = targets_for_day(signals, history, close, d, settings, th, set())
+        th = with_regime(throttle(equity, peak, last_equity, settings.risk), close, d, settings.risk)
+        w, conv, view, _ = targets_for_day(signals, history, close, d, settings, th, set())
+        conv_path.append(conv.rename(d))
         w = w.reindex(close.columns).fillna(0.0)
         # Same no-trade band as live order planning: skip small adjustments,
         # but always allow a full exit.
@@ -153,4 +158,6 @@ def run_backtest(
         ensemble=pd.DataFrame(ens_path),
         benchmark=bench,
         tune_log=tune_log,
+        conviction=pd.DataFrame(conv_path).reindex(columns=close.columns).fillna(0.0),
+        signals=signals,
     )

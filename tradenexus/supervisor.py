@@ -28,7 +28,9 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from .accuracy import PredictionLog, holdout_test
 from .backtest import backtest_report, run_backtest
+from .data import closes
 from .broker import BOT_PREFIX
 from .config import LiveControls, Settings
 from .data import synthetic_bars
@@ -91,6 +93,9 @@ class Supervisor:
         self.failures = 0
         self.jobs: dict[str, dict] = {}
         self.backtest: dict | None = self._read_json(os.path.join(data_dir, "backtest.json"))
+        self.accuracy: dict | None = self._read_json(os.path.join(data_dir, "accuracy.json"))
+        self.predictions = PredictionLog(os.path.join(data_dir, "predictions.json"))
+        self._ok_at: dict[str, datetime] = {}  # last success per data source, for the watchdog
         self.plugin_problems: list[str] = []
         self._order_status: dict[str, str] = {}
         self._due = {"clock": datetime.min.replace(tzinfo=timezone.utc), "quotes": datetime.min.replace(tzinfo=timezone.utc),
@@ -196,10 +201,14 @@ class Supervisor:
         if (self.controls.auto_learn and not is_open and self._learn_due()
                 and not self._job_running("learn") and self.history is not None):
             self.learn_now(auto=True)
+        if now >= self._due.get("watchdog", now):
+            self._watchdog()
+            self._due["watchdog"] = now + timedelta(seconds=30)
 
     def _refresh_clock(self) -> None:
         try:
             clock = self.broker.clock()
+            self._ok_at["clock"] = self._now()
             with self._lock:
                 was_open = self.clock and self.clock["is_open"]
                 self.clock = clock
@@ -216,6 +225,7 @@ class Supervisor:
     def _refresh_quotes(self, every: int) -> None:
         try:
             quotes = self.feed.snapshots(self.settings.universe)
+            self._ok_at["quotes"] = self._now()
             with self._lock:
                 self.quotes = quotes
                 self.quotes_at = iso(self._now())
@@ -232,6 +242,7 @@ class Supervisor:
             account = self.broker.account_info()
             positions = self.broker.positions()
             orders = self.broker.orders(after=self._session_start().replace(hour=0, minute=0))
+            self._ok_at["account"] = self._now()
             with self._lock:
                 self.account, self.positions, self.orders_today = account, positions, orders
             self._track_fills(orders)
@@ -487,6 +498,15 @@ class Supervisor:
             self.last_check = now
             self.state.last_run = now_iso()
         self._save()
+        # Remember what the bot predicted, to score it once the outcomes are known.
+        try:
+            self.predictions.record(today.isoformat(), iso(now), controls.mode, {
+                s: {"price": float(prices[s]), "conviction": round(float(decision.conviction.get(s, 0.0)), 4),
+                    "weight": round(float(decision.targets.get(s, 0.0)), 4)}
+                for s in self.settings.universe if s in prices.index and s not in stale and prices[s] > 0
+            })
+        except Exception as exc:
+            self._log_error_once("predictions", f"Couldn't save predictions: {exc}")
         self._journal("live_check", summary)
         n_sent = len(results)
         verb = "would place" if controls.mode == "watch" else "placed"
@@ -826,6 +846,191 @@ class Supervisor:
         self._save()
         self.log("warn", f"Restored settings from {name}.", "control")
 
+    # ------------------------------------------------------------------ accuracy
+
+    def run_accuracy(self, folds: int = 3, months: float = 12) -> None:
+        if not (1 <= folds <= 5) or not (3 <= months <= 24):
+            raise ValueError("pick 1-5 test periods of 3-24 months")
+        self._start_job("accuracy", self._accuracy_job, int(folds), int(months * 21))
+        self.log("info", f"Accuracy test started: {folds} unseen period(s) of {months:g} months.", "accuracy")
+
+    def _accuracy_job(self, folds: int, test_days: int) -> str:
+        from .accuracy import walk_forward_test
+
+        specs = self.state.strategy_specs()
+        years = max(6.0, folds * test_days / 252 + 5)
+        bars = self._fetch_history(years)
+        if folds > 1:
+            report = walk_forward_test(bars, self.settings, specs, folds=folds, test_days=test_days)
+        else:
+            report = {**holdout_test(bars, self.settings, specs, holdout_days=test_days), "kind": "holdout"}
+        os.makedirs(self.data_dir, exist_ok=True)
+        with open(os.path.join(self.data_dir, "accuracy.json"), "w", encoding="utf-8") as f:
+            json.dump(report, f)
+        with self._lock:
+            self.accuracy = report
+        msg = "Accuracy test done. " + report["verdict"]["text"]
+        self.log("info" if report["verdict"]["level"] == "good" else "warn", msg, "accuracy")
+        return msg
+
+    def accuracy_info(self) -> dict:
+        # A report written by `python -m tradenexus accuracy` shows up without a restart.
+        path = os.path.join(self.data_dir, "accuracy.json")
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime != getattr(self, "_accuracy_mtime", None):
+                self._accuracy_mtime = mtime
+                self.accuracy = self._read_json(path) or self.accuracy
+        except OSError:
+            pass
+        live = {"days_recorded": len(self.predictions.days)}
+        if self.history is not None:
+            try:
+                live = self.predictions.evaluate(closes(self.history))
+            except Exception as exc:
+                live["error"] = str(exc)
+        return {"report": self.accuracy, "live": live, "job": self.jobs.get("accuracy")}
+
+    def daily_stats(self, days: int = 30) -> dict:
+        """Per-day results for the account: end-of-day equity, profit/loss, and
+        the bot's orders and fills that day. Cached for a minute."""
+        if not self.broker:
+            return {"days": []}
+        cached = getattr(self, "_daily_cache", None)
+        if cached and cached[0] == days and (self._now() - cached[1]).total_seconds() < 60:
+            return cached[2]
+        history = self.broker.portfolio_history(days)
+        since = self.ny_now() - timedelta(days=days + 3)
+        per_day: dict[str, dict] = {}
+        for o in self.broker.orders(after=since):
+            if not (o.get("client_order_id") or "").startswith(BOT_PREFIX) or not o.get("submitted_at"):
+                continue
+            day = pd.Timestamp(o["submitted_at"]).tz_convert(NY).date().isoformat()
+            d = per_day.setdefault(day, {"orders": 0, "filled": 0, "bought": 0.0, "sold": 0.0})
+            d["orders"] += 1
+            filled = (o.get("filled_qty") or 0) * (o.get("filled_avg_price") or 0)
+            if o.get("status") == "filled" or filled:
+                d["filled"] += 1 if o.get("status") == "filled" else 0
+                d["bought" if o.get("side") == "buy" else "sold"] += filled
+        rows = []
+        for h in reversed(history):
+            day = per_day.get(h["date"], {})
+            rows.append({**h, "orders": day.get("orders", 0), "filled": day.get("filled", 0),
+                         "bought": round(day.get("bought", 0.0), 2), "sold": round(day.get("sold", 0.0), 2)})
+        out = {"days": rows}
+        self._daily_cache = (days, self._now(), out)
+        return out
+
+    # ------------------------------------------------------------------ watchdog
+
+    def health(self) -> dict:
+        """Everything that looks wrong right now, worst first. Used by the
+        dashboard, the watchdog log and anyone overseeing the bot."""
+        now = self._now()
+        issues: list[tuple[str, str, str]] = []
+
+        def add(level, code, message):
+            issues.append((level, code, message))
+
+        def age_min(key):
+            t = self._ok_at.get(key)
+            return None if t is None else (now - t).total_seconds() / 60
+
+        with self._lock:
+            is_open = bool(self.clock and self.clock["is_open"])
+            if not self.has_keys:
+                add("critical", "no_keys", "No Alpaca keys: add them to .env and restart.")
+            else:
+                a = age_min("clock")
+                if a is None or a > 3:
+                    add("critical", "broker_down", "Can't reach Alpaca" + (f" for {a:.0f} min." if a else "."))
+                q = age_min("quotes")
+                if is_open and (q is None or q > 2):
+                    add("critical", "no_prices", "No live prices" + (f" for {q:.0f} min." if q else " yet."))
+                acc = age_min("account")
+                if (self.running or is_open) and acc is not None and acc > 5:
+                    add("warning", "account_stale", f"Account data is {acc:.0f} min old.")
+            if self.history is None:
+                loading = self.jobs.get("history", {}).get("status") == "running"
+                add("info" if loading else "warning", "no_history",
+                    "Loading daily price history…" if loading else "Daily price history isn't loaded.")
+            if self.account and (self.account.get("trading_blocked") or self.account.get("account_blocked")):
+                add("critical", "blocked", "Alpaca says the account is blocked from trading.")
+            if not self.settings.paper:
+                add("warning", "live_money", "Live trading with real money is unlocked.")
+            if self.state.halted:
+                add("warning", "halted", "Halt is on: the bot is going to cash.")
+            if self.failures:
+                add("critical" if self.failures >= 2 else "warning", "check_failed",
+                    f"{self.failures} check(s) in a row failed.")
+
+            # Is the trading loop actually running on schedule?
+            if self.running and is_open and self.controls.schedule == "intraday":
+                window = self._window()
+                grace = timedelta(minutes=2 * self.controls.interval_minutes + 5)
+                if window and now.astimezone(NY) > window[0] + grace:
+                    if self.last_check is None or now - self.last_check > grace:
+                        add("critical", "checks_stalled", "Checks have stopped running during market hours.")
+            if self.running and self.controls.mode == "watch":
+                add("info", "watch_only", "Watch only: orders are logged, not sent.")
+            if not self.running and is_open and self.has_keys:
+                add("info", "stopped", "The market is open but the bot is stopped.")
+
+            # Market data quality
+            if is_open and self.quotes:
+                old = [s for s, qq in self.quotes.items() if qq.age(now) > timedelta(minutes=15)]
+                if len(old) > len(self.settings.universe) / 4:
+                    add("warning", "stale_quotes", f"{len(old)} of {len(self.settings.universe)} symbols have no trade in 15+ min.")
+
+            # Money
+            acct = self.account or {}
+            eq, last, peak = acct.get("equity"), acct.get("last_equity"), self.state.peak_equity
+            if eq and peak:
+                dd = eq / max(peak, eq) - 1
+                if dd <= -self.settings.risk.drawdown_halt:
+                    add("critical", "drawdown", f"Drawdown {dd:.1%} hit the halt limit.")
+                elif dd <= -self.settings.risk.drawdown_reduce:
+                    add("warning", "drawdown", f"Drawdown {dd:.1%}: exposure is halved.")
+            if eq and last and eq / last - 1 <= -self.settings.risk.daily_loss_limit:
+                add("warning", "day_loss", f"Down {eq / last - 1:.1%} today.")
+            universe = set(self.settings.universe)
+            invested = sum((p.get("market_value") or 0) for p in self.positions if p["symbol"] in universe)
+            budget = min(self.controls.capital_usd, eq or self.controls.capital_usd)
+            if budget and invested > budget * 1.1:
+                add("warning", "over_budget", f"Invested ${invested:,.0f}, above the ${budget:,.0f} budget.")
+
+            # Orders
+            bot = [o for o in self.orders_today if (o.get("client_order_id") or "").startswith(BOT_PREFIX)]
+            rejected = [o for o in bot if o.get("status") in ("rejected", "expired")]
+            if rejected:
+                add("warning", "rejected", f"{len(rejected)} bot order(s) rejected or expired today.")
+            stuck = [o for o in bot if o.get("status") in OPEN_STATUSES and o.get("submitted_at")
+                     and now - pd.Timestamp(o["submitted_at"]).to_pydatetime() > timedelta(minutes=10)]
+            if stuck:
+                add("warning", "unfilled", f"{len(stuck)} bot order(s) unfilled for 10+ min.")
+            for name, job in self.jobs.items():
+                if job.get("status") == "failed":
+                    add("warning", f"job_{name}", f"{name.capitalize()} failed: {job.get('message', '')[:120]}")
+
+        rank = {"critical": 0, "warning": 1, "info": 2}
+        issues.sort(key=lambda x: rank[x[0]])
+        level = issues[0][0] if issues and issues[0][0] != "info" else "ok"
+        return {"level": level, "checked_at": iso(now),
+                "issues": [{"level": lv, "code": c, "message": m} for lv, c, m in issues]}
+
+    def _watchdog(self) -> None:
+        """Log health problems when they appear and when they clear."""
+        h = self.health()
+        current = {i["code"]: i for i in h["issues"] if i["level"] != "info"}
+        before = getattr(self, "_health_codes", {})
+        for code, issue in current.items():
+            if code not in before:
+                self.log("error" if issue["level"] == "critical" else "warn", "Watchdog: " + issue["message"], "watchdog")
+        for code, issue in before.items():
+            if code not in current:
+                self.log("info", "Watchdog: resolved — " + issue["message"], "watchdog")
+        self._health_codes = current
+
     # ------------------------------------------------------------------ read models
 
     def status(self) -> dict:
@@ -861,6 +1066,7 @@ class Supervisor:
                              "ai_summary": (self.state.ai_review or {}).get("summary"),
                              "tune_history": self.state.tune_history[-20:]},
                 "history": {"loaded": self.history is not None, "day": self.history_day},
+                "health": self.health(),
                 "last_event": self.events[-1]["id"] if self.events else 0,
             }
 
