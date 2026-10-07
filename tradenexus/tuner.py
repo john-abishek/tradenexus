@@ -16,7 +16,7 @@ from . import indicators as ind
 from .config import LearningConfig
 from .data import closes as closes_of
 from .learner import strategy_returns
-from .strategies import REGISTRY
+from .strategies import StrategySpec, default_specs
 
 
 @dataclass
@@ -34,20 +34,25 @@ WARMUP = 250
 
 def _score(cls, params: dict, bars, close: pd.DataFrame, valid_days: int) -> tuple[float, float]:
     strat = cls(**params)
-    signals = {strat.name: pd.DataFrame({s: strat.exposure(b) for s, b in bars.items()}).fillna(0.0)}
-    rets = strategy_returns(signals, close)[strat.name]
+    signals = {"s": pd.DataFrame({s: strat.exposure(b) for s, b in bars.items()}).fillna(0.0)}
+    rets = strategy_returns(signals, close)["s"]
     train, valid = rets.iloc[WARMUP:-valid_days], rets.iloc[-valid_days:]
     return ind.sharpe(train), ind.sharpe(valid)
 
 
-def tune(bars, current_params: dict[str, dict], cfg: LearningConfig) -> list[TuneResult]:
+def tune(bars, current_params: dict[str, dict], cfg: LearningConfig,
+         specs: list[StrategySpec] | None = None) -> list[TuneResult]:
+    """Retune every enabled strategy. Results are keyed by spec id."""
     days = int(cfg.tune_years * 252)
     # Keep 250 extra days so long lookbacks are warmed up before scoring.
     bars = {s: b.tail(days + WARMUP) for s, b in bars.items()}
     close = closes_of(bars)
     results = []
-    for name, cls in REGISTRY.items():
-        current = {**cls.defaults, **current_params.get(name, {})}
+    for spec in default_specs() if specs is None else specs:
+        if not spec.enabled:
+            continue
+        name, cls = spec.id, spec.cls
+        current = {**cls.defaults, **spec.params, **current_params.get(name, {})}
         cur_train, cur_valid = _score(cls, current, bars, close, cfg.tune_validation_days)
         current_score = min(cur_train, cur_valid)
         best, best_score = current, current_score

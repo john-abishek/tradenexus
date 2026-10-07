@@ -34,6 +34,55 @@ python -m tradenexus status       # what the bot remembers
 python -m tradenexus resume       # restart after a 20% drawdown halt
 ```
 
+## The live service and dashboard
+
+```powershell
+cd dashboard
+npm start            # or: python -m tradenexus serve   -> http://localhost:8765
+```
+
+The service runs on your machine and keeps running until you stop it (Ctrl+C).
+It reads `.env` itself. Trading is always **stopped** when it starts.
+
+- **Real-time prices.** It polls Alpaca's real-time snapshots (the free IEX
+  feed by default; set `TRADENEXUS_FEED=sip` if your plan includes SIP). While
+  the market is open, today's bar is built from live prices, so every check
+  sees the market as it is right now.
+- **Watch only or paper trading.** *Watch only* runs every check and logs the
+  orders it would place without sending them. *Start paper trading* sends
+  them to your Alpaca paper account. Live money still needs the unlock phrase
+  in the environment; the dashboard can't switch it on.
+- **How much it trades** (Trade settings): a budget (the most it may have
+  invested), a maximum per order (bigger changes are split across checks), a
+  maximum per symbol, a minimum order, and a cap on orders per day. Orders are
+  marketable limit orders a few basis points through the live price by default.
+- **When it trades**: every N minutes through the day, or once near the close
+  (what the backtest models). It waits a few minutes after the open, stops
+  just before the close, and won't reverse a symbol it traded within the
+  cooldown.
+- **Supervision**: live account, positions, prices, the bot's target for each
+  symbol, strategy weights, every order and fill, and a running activity log.
+  *Halt* sends it to cash at the next check. *Close all positions* stops it and
+  sells everything in its universe. It never touches symbols outside its
+  universe or cancels orders it didn't place, and three failed checks in a row
+  stop trading.
+- **Learning**: *Learn now* retunes every strategy. With auto-learn on, that
+  also happens after every close, followed by the AI review if
+  `ANTHROPIC_API_KEY` is set.
+- **Revert**: back to the factory strategies and settings. A snapshot is saved
+  first, so *Restore a snapshot* undoes it.
+- **Strategies**: switch any strategy on or off, change its settings, add more
+  from the catalog (trend, mean reversion, breakout, learned model, MACD trend,
+  Bollinger reversion, momentum; up to 8 at once), or write your own in
+  `custom_strategies/` (see `_template.py`). *Backtest this set* replays
+  history with exactly the strategies you've configured.
+
+The API binds to 127.0.0.1 and needs a per-session token that only the
+dashboard page carries, so other websites can't drive it. Keep the PC awake
+and the service running during market hours; if it stops, nothing trades.
+Don't run the GitHub Actions schedule at the same time, or two bots will trade
+one account.
+
 ## Backtesting on GitHub
 
 Add the repository secrets `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (your
@@ -66,7 +115,12 @@ run.
 
 | File | What it does |
 |---|---|
-| `tradenexus/strategies.py` | The four strategies |
+| `tradenexus/strategies.py` | Strategy catalog, configured strategies, custom plugins |
+| `tradenexus/live.py` | Real-time prices, today's live bar, live order sizing |
+| `tradenexus/supervisor.py` | The live loop: schedule, checks, orders, learning, revert |
+| `tradenexus/service.py` | Local web server: dashboard + control API |
+| `dashboard/` | The dashboard (`npm start`) |
+| `custom_strategies/` | Your own strategies (copy `_template.py`) |
 | `tradenexus/learner.py` | Strategy track records, ensemble weights, benching |
 | `tradenexus/tuner.py` | Nightly walk-forward parameter retuning |
 | `tradenexus/risk.py` | Volatility sizing and circuit breakers |

@@ -24,9 +24,26 @@ class BotState:
     last_tune: str | None = None
     tune_history: list[dict] = field(default_factory=list)
     last_run: str | None = None
+    # Configured strategies (StrategySpec dicts). Empty means the factory set.
+    strategies: list[dict] = field(default_factory=list)
+    # Live service settings (LiveControls fields). Empty means defaults.
+    controls: dict = field(default_factory=dict)
+    # Dashboard kill switch: target zero exposure until switched off.
+    halted: bool = False
 
     def active_pauses(self, today: str) -> set[str]:
         return {name for name, until in self.ai_paused.items() if until >= today}
+
+    def strategy_specs(self):
+        from .strategies import specs_from_state
+
+        return specs_from_state(self.strategies)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "BotState":
+        """Load saved state, ignoring fields this version doesn't know."""
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in data.items() if k in known})
 
 
 def now_iso() -> str:
@@ -42,7 +59,7 @@ class LocalStore:
         if not os.path.exists(self.path):
             return BotState()
         with open(self.path) as f:
-            return BotState(**json.load(f))
+            return BotState.from_dict(json.load(f))
 
     def save(self, state: BotState) -> None:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
@@ -55,6 +72,20 @@ class LocalStore:
         os.makedirs(os.path.dirname(self.journal_path) or ".", exist_ok=True)
         with open(self.journal_path, "a") as f:
             f.write(json.dumps({"at": now_iso(), "kind": kind, **payload}, default=str) + "\n")
+
+    def recent(self, limit: int = 100) -> list[dict]:
+        """The newest journal entries, newest first."""
+        if not os.path.exists(self.journal_path):
+            return []
+        with open(self.journal_path, encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+        out = []
+        for line in reversed(lines):
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return out
 
 
 class SupabaseStore:
@@ -74,7 +105,7 @@ class SupabaseStore:
         r = self.http.get(f"{self.base}/bot_state", params={"id": "eq.main", "select": "state"}, timeout=30)
         r.raise_for_status()
         rows = r.json()
-        return BotState(**rows[0]["state"]) if rows else BotState()
+        return BotState.from_dict(rows[0]["state"]) if rows else BotState()
 
     def save(self, state: BotState) -> None:
         r = self.http.post(
@@ -92,6 +123,12 @@ class SupabaseStore:
             timeout=30,
         )
         r.raise_for_status()
+
+    def recent(self, limit: int = 100) -> list[dict]:
+        r = self.http.get(f"{self.base}/bot_journal",
+                          params={"select": "at,kind,payload", "order": "at.desc", "limit": str(limit)}, timeout=30)
+        r.raise_for_status()
+        return [{"at": row["at"], "kind": row["kind"], **(row["payload"] or {})} for row in r.json()]
 
 
 def open_store(settings):
