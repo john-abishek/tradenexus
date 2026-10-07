@@ -114,11 +114,11 @@ function renderReport(rep) {
     el('section', { class: 'kpis' },
       kpi('Return, average unseen year', pct(oos.metrics.bot_total_return, 1, true), `SPY ${pct(oos.metrics.benchmark_total_return, 1, true)}`),
       kpi('Sharpe on unseen data', num(oos.metrics.bot_sharpe), `${num(ins.metrics.bot_sharpe)} in training`),
-      kpi('Picks right, next day', rate(p1.hit_rate), `vs ${rate(p1.base_rate)} for any stock · IC ${num(p1.ic_mean)}`),
-      kpi('Picks right, next week', rate(p5.hit_rate), `vs ${rate(p5.base_rate)} (edge ${pct(p5.edge, 1, true)})`),
-      kpi('Picks right, next month', rate(p20.hit_rate), `vs ${rate(p20.base_rate)} (edge ${pct(p20.edge, 1, true)})`)),
+      kpi('Picks right, next day', rate(p1.hit_rate), `vs ${rate(p1.base_rate)} by chance · IC ${num(p1.ic_mean)}`),
+      kpi('Picks right, next week', rate(p5.hit_rate), `vs ${rate(p5.base_rate)} by chance (edge ${pct(p5.edge, 1, true)})`),
+      kpi('Picks right, next month', rate(p20.hit_rate), `vs ${rate(p20.base_rate)} by chance (edge ${pct(p20.edge, 1, true)})`)),
     el('article', { class: 'glass panel' },
-        el('div', { class: 'head' }, el('div', {}, el('h2', { text: 'Each unseen period' }), el('p', { class: 'sub', text: 'Trained only on data before each period, settings frozen · picks right vs any stock rising' }))),
+        el('div', { class: 'head' }, el('div', {}, el('h2', { text: 'Each unseen period' }), el('p', { class: 'sub', text: 'Trained only on data before each period, settings frozen · picks right vs what the same symbols did anyway' }))),
         el('div', { class: 'tablewrap' }, el('table', { class: 'table live-table' },
           el('thead', {}, el('tr', {}, ['Period', 'Return', 'SPY', 'Sharpe', 'Max DD', 'Next day', 'Next week', 'Next month'].map((h, i) => el('th', { class: i ? 'num' : '', text: h })))),
           el('tbody', {}, folds.map((f) => {
@@ -136,9 +136,9 @@ function renderReport(rep) {
     el('section', { class: 'row acc2' },
     el('article', { class: 'glass panel' },
       el('div', { class: 'head' }, el('div', {}, el('h2', { text: 'Strategies on unseen data' }),
-        el('p', { class: 'sub', text: 'How often each strategy’s picks rose the next day, against any stock rising' }))),
+        el('p', { class: 'sub', text: 'How often each strategy’s picks rose the next day, against how often the same symbols rose anyway' }))),
       el('table', { class: 'table' },
-        el('thead', {}, el('tr', {}, ['Strategy', 'Right, next day', 'Any stock', 'Edge, next day', 'Edge, next month', 'Avg weight']
+        el('thead', {}, el('tr', {}, ['Strategy', 'Right, next day', 'By chance', 'Edge, next day', 'Edge, next month', 'Avg weight']
           .map((h, i) => el('th', { class: i ? 'num' : '', text: h })))),
         el('tbody', {}, strategies.map(([id, s]) => {
           const years = s.years ?? 1;
@@ -169,7 +169,7 @@ function renderLive(live) {
       enough ? null : statusChip('neutral', live.days_recorded ? `${live.days_recorded} day${live.days_recorded === 1 ? '' : 's'} recorded` : 'Nothing recorded yet')),
     live.days_recorded ? el('div', { class: 'kpis kpis3' },
       kpi('Days scored (next day)', String(h1.days ?? 0), enough ? `${fmtDate(live.first_day)} – ${fmtDate(live.last_day)}` : 'About 20 trading days before it means much'),
-      kpi('Picks right, next day', rate(h1.hit_rate), h1.base_rate != null ? `vs ${rate(h1.base_rate)} for any stock` : 'waiting for outcomes'),
+      kpi('Picks right, next day', rate(h1.hit_rate), h1.base_rate != null ? `vs ${rate(h1.base_rate)} by chance` : 'waiting for outcomes'),
       kpi('Picks right, next week', rate(h5.hit_rate), h5.base_rate != null ? `vs ${rate(h5.base_rate)} · ${h5.days} days scored` : 'waiting for outcomes'))
       : el('p', { class: 'sub empty-inline', text: 'Start the bot (Watch only is enough) during market hours and its predictions will be scored here.' }),
     live.daily?.length ? el('div', {}, el('h3', { class: 'subhead', text: 'Day by day' }), dailyTable(live.daily, { live: true })) : null);

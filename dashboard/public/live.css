@@ -153,6 +153,11 @@ dialog.dlg::backdrop { background: rgba(30,32,36,.28); -webkit-backdrop-filter: 
 .toast.out { opacity: 0; transform: translateY(6px); }
 .toast .sdot { box-shadow: none; }
 
+/* Strategy presets */
+.presets { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.presets .seg button { padding: 6px 12px; font-size: 12.5px; }
+.presets .seg button[aria-pressed="true"]:disabled { opacity: 1; cursor: default; }
+
 /* Watchdog issues in the control bar */
 .issues { margin: 0; padding: 0 0 0 16px; font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
 

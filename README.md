@@ -4,16 +4,26 @@ A self-learning, self-correcting trading bot for US stocks and ETFs on
 [Alpaca](https://alpaca.markets). It runs in **paper trading** (simulated
 money) by default.
 
-Four strategies (trend following, mean reversion, breakout, and a
-self-retraining model) trade side by side. The bot moves money toward
-whichever are working, benches the ones that aren't, retunes their settings
-every night, and has Claude review each day and dial risk down when something
-looks off. Circuit breakers cut exposure on drawdowns and bad days.
+By default it runs in **accurate mode**: it buys sharp short-term dips in
+symbols that are still in a long-term uptrend, around a core index position.
+On three years it was never trained on (Oct 2023 – Oct 2026), its picks beat
+chance over the next week in 2 of 3 years (+2.5 points over what the same
+symbols did anyway on average, rank IC 0.04), with a Sharpe of 1.48 and a worst
+drawdown of 6.5%. That's a modest, uneven edge (most of it came in the latest
+year), not a crystal ball. The
+original four-strategy setup (trend, mean reversion, breakout, learned model)
+earned more in that bull market (+19% vs +14% a year) but its picks were
+slightly worse than chance at every horizon; it's one click away as the *Original four* preset.
+
+The bot moves money toward whichever strategies are working, benches the ones
+that aren't, retunes their settings every night, and has Claude review each
+day and dial risk down when something looks off. Circuit breakers cut exposure
+on drawdowns and bad days.
 
 See [docs/STRATEGY.md](docs/STRATEGY.md) for the full strategy plan.
 
 ```
-bars -> 4 strategies -> track records -> ensemble weights -> volatility sizing
+bars -> strategies -> track records -> ensemble weights -> volatility sizing
      -> risk throttle (drawdown, daily loss, AI review) -> orders on Alpaca
 ```
 

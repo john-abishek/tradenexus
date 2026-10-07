@@ -23,6 +23,19 @@ DEFAULT_UNIVERSE = [
 ]
 
 
+# A broad set of long-lived, liquid ETFs across sectors, industries, countries,
+# bonds, commodities and real estate. Ranking strategies need a wide field to
+# choose from, and ETFs don't have the survivorship bias of today's stock lists.
+ETF_UNIVERSE = [
+    "SPY", "QQQ", "IWM", "DIA", "MDY",
+    "XLK", "XLF", "XLE", "XLV", "XLY", "XLP", "XLI", "XLU", "XLB", "XLRE",
+    "SMH", "XBI", "KRE", "ITB", "XOP",
+    "EFA", "EEM", "EWJ", "EWG", "EWU", "EWZ", "FXI", "EWY", "EWT", "EWC", "INDA",
+    "TLT", "IEF", "SHY", "LQD", "HYG", "TIP",
+    "GLD", "SLV", "DBC", "VNQ",
+]
+
+
 @dataclass
 class RiskLimits:
     # Annualised volatility the whole portfolio aims for.
@@ -42,6 +55,11 @@ class RiskLimits:
     # Market regime filter: when SPY closes below its 200-day average, scale
     # exposure by regime_cut (0.5 = half). Off when regime_cut is 1.0.
     regime_cut: float = 1.0
+    # Largest share a broad index fund (SPY, QQQ, ...) may take; never below max_position.
+    max_index_position: float = 0.6
+    # Split the volatility budget across the symbols the bot wants rather than
+    # the whole universe, so a selective strategy set uses its budget.
+    size_by_active: bool = True
 
 
 @dataclass
@@ -97,6 +115,10 @@ class LiveControls:
     auto_learn: bool = True
     # Start trading again automatically when the service restarts.
     resume_on_restart: bool = False
+    # Position sizing (applied to RiskLimits; see apply_risk_controls).
+    size_by_active: bool = True
+    max_index_pct: float = 0.6
+    regime_cut: float = 1.0
 
     LIMITS = {
         "capital_usd": (0.0, 10_000_000.0),
@@ -110,6 +132,8 @@ class LiveControls:
         "cooldown_minutes": (0, 390),
         "limit_collar_bps": (1.0, 200.0),
         "max_orders_per_day": (1, 1000),
+        "max_index_pct": (0.01, 1.0),
+        "regime_cut": (0.0, 1.0),
     }
     CHOICES = {"mode": ("watch", "paper"), "schedule": ("intraday", "near_close"), "order_type": ("limit", "market")}
 
@@ -154,6 +178,18 @@ class LiveControls:
         from dataclasses import asdict
 
         return asdict(self)
+
+
+def apply_risk_controls(risk: "RiskLimits", controls: "LiveControls | dict | None") -> "RiskLimits":
+    """Copy the sizing settings chosen in the dashboard onto the risk limits,
+    so live trading, backtests and accuracy tests size positions the same way."""
+    if controls is None:
+        return risk
+    c = controls if isinstance(controls, LiveControls) else LiveControls.from_dict(controls)
+    risk.size_by_active = c.size_by_active
+    risk.max_index_position = c.max_index_pct
+    risk.regime_cut = c.regime_cut
+    return risk
 
 
 def load_dotenv(path: str = ".env") -> list[str]:

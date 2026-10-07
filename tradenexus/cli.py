@@ -18,7 +18,7 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 
-from .config import Settings, load_dotenv
+from .config import Settings, apply_risk_controls, load_dotenv
 from .data import closes, load_alpaca_bars, synthetic_bars
 from .engine import Decision, decide
 from .state import BotState, now_iso, open_store
@@ -88,6 +88,7 @@ def cmd_trade(args, settings: Settings) -> int:
         print("LIVE TRADING is unlocked. Real money is at risk.", file=sys.stderr)
     store = open_store(settings)
     state = store.load()
+    apply_risk_controls(settings.risk, state.controls)
     broker = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, paper=settings.paper)
     if not broker.market_open() and not args.force:
         print("Market is closed; nothing to do. Use --force to run anyway.")
@@ -132,6 +133,7 @@ def cmd_learn(args, settings: Settings) -> int:
 
     store = open_store(settings)
     state = store.load()
+    apply_risk_controls(settings.risk, state.controls)
     bars = _load_bars(settings)
 
     # 1. Retune strategy parameters on recent history.
@@ -182,7 +184,9 @@ def cmd_backtest(args, settings: Settings) -> int:
         bars = synthetic_bars(settings.universe, days=args.days)
     else:
         bars = _load_bars(settings, years=args.years)
-    result = run_backtest(bars, settings, retune_every=args.retune_every or None)
+    state = open_store(settings).load()
+    apply_risk_controls(settings.risk, state.controls)
+    result = run_backtest(bars, settings, retune_every=args.retune_every or None, specs=state.strategy_specs())
     metrics = result.metrics()
     print(json.dumps({k: round(v, 4) for k, v in metrics.items()}, indent=2))
     if result.tune_log:
@@ -219,7 +223,7 @@ def cmd_accuracy(args, settings: Settings) -> int:
     load_plugins("custom_strategies")
     state = open_store(settings).load()
     specs = state.strategy_specs()
-    settings.risk.regime_cut = state.controls.get("regime_cut", settings.risk.regime_cut)
+    apply_risk_controls(settings.risk, state.controls)
     holdout = int(args.holdout_months * 21)
     if args.synthetic or not settings.alpaca_key:
         bars = synthetic_bars(settings.universe, days=args.days)
@@ -244,12 +248,20 @@ def cmd_experiment(args, settings: Settings) -> int:
     from .strategies import load_plugins
 
     load_plugins("custom_strategies")
+    from dataclasses import replace
+
     specs = open_store(settings).load().strategy_specs()
-    if args.synthetic or not settings.alpaca_key:
-        bars = synthetic_bars(settings.universe, days=args.days)
-    else:
-        bars = _load_bars(settings, years=args.years)
-    rows = compare(bars, settings, specs, folds=args.folds, only=args.only or None)
+
+    def load(universe):
+        if args.synthetic or not settings.alpaca_key:
+            return synthetic_bars(universe, days=args.days)
+        bars = _load_bars(replace(settings, universe=universe), years=args.years)
+        missing = sorted(set(universe) - set(bars))
+        if missing:
+            print(f"  (no data for {', '.join(missing)})")
+        return bars
+
+    rows = compare(load, settings, specs, folds=args.folds, only=args.only or None)
     print(format_table(rows))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:

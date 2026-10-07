@@ -32,13 +32,13 @@ from .accuracy import PredictionLog, holdout_test
 from .backtest import backtest_report, run_backtest
 from .data import closes
 from .broker import BOT_PREFIX
-from .config import LiveControls, Settings
+from .config import LiveControls, Settings, apply_risk_controls
 from .data import synthetic_bars
 from .engine import decide
 from .live import merge_live_bars, plan_live_orders
 from .state import BotState, now_iso
 from .strategies import (
-    CATALOG, MAX_STRATEGIES, StrategySpec, catalog_info, coerce_params, free_slot, new_id, param_kinds,
+    CATALOG, MAX_STRATEGIES, PRESETS, StrategySpec, catalog_info, coerce_params, free_slot, new_id, param_kinds,
 )
 from .tuner import tune
 
@@ -69,6 +69,7 @@ class Supervisor:
         self.data_dir = data_dir
         self.state: BotState = store.load()
         self.controls = LiveControls.from_dict(self.state.controls)
+        apply_risk_controls(self.settings.risk, self.controls)
 
         self._lock = threading.RLock()  # guards everything below
         self._work = threading.Lock()  # one check or learning update at a time
@@ -652,6 +653,7 @@ class Supervisor:
         changes = {k: v for k, v in changes.items() if k != "mode"}  # mode is set by start
         with self._lock:
             self.controls = self.controls.updated(changes)
+            apply_risk_controls(self.settings.risk, self.controls)
             if "schedule" in changes or "interval_minutes" in changes:
                 self.next_check = None
         self._save()
@@ -667,10 +669,39 @@ class Supervisor:
     def _put_specs(self, specs: list[StrategySpec]) -> None:
         self.state.strategies = [s.to_dict() for s in specs]
 
+    def current_preset(self) -> str | None:
+        types = tuple(s.type for s in self._specs() if s.enabled and not s.params)
+        for name, p in PRESETS.items():
+            if sorted(types) == sorted(p["types"]) and all(
+                    getattr(self.controls, k) == v for k, v in p["controls"].items()):
+                return name
+        return None
+
+    def apply_preset(self, name: str) -> dict:
+        """Switch to a ready-made strategy set and its sizing. Snapshot first."""
+        if name not in PRESETS:
+            raise KeyError(name)
+        p = PRESETS[name]
+        snap = self.snapshot(f"before-{name}")
+        specs = [StrategySpec(id=t, type=t, slot=i) for i, t in enumerate(p["types"])]
+        with self._lock:
+            self._put_specs(specs)
+            for s in specs:
+                self.state.params.pop(s.id, None)
+            self.controls = self.controls.updated(p["controls"])
+            apply_risk_controls(self.settings.risk, self.controls)
+        self._save()
+        self.log("info", f"Switched to {p['title']}. Snapshot saved as {snap}.", "strategy")
+        self._journal("strategy", {"action": "preset", "preset": name, "snapshot": snap})
+        return {"preset": name, "snapshot": snap}
+
     def strategies_info(self) -> dict:
         with self._lock:
             specs = self._specs()
             return {
+                "presets": [{"name": n, "title": p["title"], "description": p["description"], "types": list(p["types"])}
+                            for n, p in PRESETS.items()],
+                "preset": self.current_preset(),
                 "strategies": [
                     {**s.to_dict(), "title": s.display, "type_title": s.cls.title or s.type,
                      "description": s.cls.description, "defaults": s.cls.defaults, "kinds": param_kinds(s.cls),
@@ -818,6 +849,7 @@ class Supervisor:
                 done.append("AI risk changes and pauses")
             if controls:
                 self.controls = LiveControls()
+                apply_risk_controls(self.settings.risk, self.controls)
                 done.append("trade settings")
             if peak and self.account:
                 self.state.peak_equity = self.account["equity"]
@@ -843,6 +875,7 @@ class Supervisor:
                       "ai_review", "halted"):
                 setattr(self.state, f, getattr(old, f))
             self.controls = LiveControls.from_dict(self.state.controls)
+            apply_risk_controls(self.settings.risk, self.controls)
         self._save()
         self.log("warn", f"Restored settings from {name}.", "control")
 
@@ -872,6 +905,18 @@ class Supervisor:
         msg = "Accuracy test done. " + report["verdict"]["text"]
         self.log("info" if report["verdict"]["level"] == "good" else "warn", msg, "accuracy")
         return msg
+
+    def backtest_info(self) -> dict | None:
+        """The latest backtest, picking up one written outside the service."""
+        path = os.path.join(self.data_dir, "backtest.json")
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime != getattr(self, "_backtest_mtime", None):
+                self._backtest_mtime = mtime
+                self.backtest = self._read_json(path) or self.backtest
+        except OSError:
+            pass
+        return self.backtest
 
     def accuracy_info(self) -> dict:
         # A report written by `python -m tradenexus accuracy` shows up without a restart.

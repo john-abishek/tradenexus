@@ -116,12 +116,34 @@ function card(s) {
       tunedKeys.length ? statusChip('good', 'Tuned by learning') : null));
 }
 
+async function switchPreset(p) {
+  const ok = await dialog({
+    title: `Switch to ${p.title}?`, confirm: 'Switch',
+    body: [el('p', { text: p.description }),
+      el('p', { class: 'sub', text: 'Your current strategies and sizing are saved as a snapshot first (More → Restore a snapshot on the Live tab undoes this). Positions are adjusted at the next check.' })],
+  });
+  if (ok) call(`presets/${p.name}`, 'POST', {}, `Switched to ${p.title}`);
+}
+
+function presetBar() {
+  if (!info.presets?.length) return null;
+  return el('div', { class: 'presets' },
+    el('span', { class: 'sub', text: 'Setup' }),
+    el('div', { class: 'seg', role: 'group', 'aria-label': 'Strategy setup' },
+      info.presets.map((p) => el('button', {
+        'aria-pressed': String(info.preset === p.name), title: p.description,
+        onclick: () => (info.preset === p.name ? null : switchPreset(p)),
+      }, p.title)),
+      info.preset ? null : el('button', { 'aria-pressed': 'true', disabled: true }, 'Custom')));
+}
+
 function render() {
   const enabled = info.strategies.filter((s) => s.enabled).length;
   const bt = jobs.backtest;
   $('#strategies-head').replaceChildren(
     el('div', {}, el('h2', { text: 'Strategies' }),
       el('p', { class: 'sub', text: `${info.strategies.length} configured, ${enabled} on · up to ${info.max} · the ensemble moves money toward whichever are working` })),
+    presetBar(),
     el('div', { class: 'ctl-actions' },
       bt?.status === 'running' ? el('span', { class: 'sub', text: 'Backtest running…' })
         : bt?.status ? el('span', { class: 'sub', text: bt.message }) : null,

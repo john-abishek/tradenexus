@@ -12,10 +12,10 @@ def _review(**kw):
 
 def test_guardrails_clamp_and_ignore_unknown_strategies():
     state = BotState()
-    changes = apply_review(state, _review(risk_multiplier=0.01, pause_strategies=["trend", "yolo"]), date(2026, 1, 5))
+    changes = apply_review(state, _review(risk_multiplier=0.01, pause_strategies=["mean_reversion", "yolo"]), date(2026, 1, 5))
     assert state.ai_risk_multiplier == 0.25
-    assert set(state.ai_paused) == {"trend"}
-    assert any("trend" in c for c in changes)
+    assert set(state.ai_paused) == {"mean_reversion"}
+    assert any("mean_reversion" in c for c in changes)
     apply_review(state, _review(risk_multiplier=5.0), date(2026, 1, 6))
     assert state.ai_risk_multiplier == 1.0
 

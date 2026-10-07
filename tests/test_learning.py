@@ -56,5 +56,5 @@ def test_strategy_returns_use_previous_days_exposure(bars):
 def test_tuner_only_switches_with_clear_improvement(bars):
     cfg = LearningConfig(tune_years=2.0, tune_margin=1e9)
     results = tune(bars, {}, cfg)
-    assert {r.strategy for r in results} == {"trend", "mean_reversion", "breakout", "learned"}
+    assert {r.strategy for r in results} == {"mean_reversion", "index_core"}
     assert not any(r.changed for r in results)

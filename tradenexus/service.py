@@ -64,6 +64,7 @@ class Api:
             ("PATCH", r"/api/strategies/([a-z0-9_]+)", lambda m, q, b: s.update_strategy(m[1], b)),
             ("DELETE", r"/api/strategies/([a-z0-9_]+)", lambda m, q, b: s.remove_strategy(m[1]) or {"ok": True}),
             ("POST", r"/api/strategies/([a-z0-9_]+)/reset", lambda m, q, b: s.reset_strategy(m[1]) or {"ok": True}),
+            ("POST", r"/api/presets/([a-z_]+)", lambda m, q, b: s.apply_preset(m[1])),
             ("PUT", r"/api/controls", lambda m, q, b: s.update_controls(b)),
             ("POST", r"/api/trading/start", lambda m, q, b: s.start_trading(b.get("mode", "watch")) or s.status()["trading"]),
             ("POST", r"/api/trading/stop", lambda m, q, b: {"cancelled": s.stop_trading()}),
@@ -72,7 +73,7 @@ class Api:
             ("POST", r"/api/close-all", lambda m, q, b: s.close_all()),
             ("POST", r"/api/learn", lambda m, q, b: s.learn_now() or {"ok": True}),
             ("POST", r"/api/backtest", lambda m, q, b: s.run_backtest(float(b.get("years", 6)), int(b.get("retune_every", 126))) or {"ok": True}),
-            ("GET", r"/api/backtest", lambda m, q, b: s.backtest or _fallback_backtest()),
+            ("GET", r"/api/backtest", lambda m, q, b: s.backtest_info() or _fallback_backtest()),
             ("GET", r"/api/accuracy", lambda m, q, b: s.accuracy_info()),
             ("GET", r"/api/daily", lambda m, q, b: s.daily_stats(max(5, min(90, int(q.get("days", ["30"])[0]))))),
             ("POST", r"/api/accuracy", lambda m, q, b: s.run_accuracy(int(b.get("folds", 3)), float(b.get("months", 12))) or {"ok": True}),
@@ -257,6 +258,10 @@ def make_handler(api: Api, auth: Auth):
             return True
 
         def _api(self, method: str):
+            # Always read the body first: replying while the client is still
+            # sending makes some clients see a reset instead of the error.
+            length = min(int(self.headers.get("Content-Length") or 0), 1_000_000)
+            raw = self.rfile.read(length) if length > 0 else b""
             if not self._guard():
                 return
             token = self.headers.get("X-TNX-Token", "")
@@ -272,9 +277,8 @@ def make_handler(api: Api, auth: Auth):
                 if "application/json" not in (self.headers.get("Content-Type") or ""):
                     self._json(415, {"error": "send JSON"})
                     return
-                length = min(int(self.headers.get("Content-Length") or 0), 1_000_000)
                 try:
-                    body = json.loads(self.rfile.read(length) or b"{}")
+                    body = json.loads(raw or b"{}")
                 except json.JSONDecodeError:
                     self._json(400, {"error": "invalid JSON"})
                     return

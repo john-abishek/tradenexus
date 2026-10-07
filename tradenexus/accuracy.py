@@ -62,23 +62,35 @@ def daily_ic(score: pd.DataFrame, fwd: pd.DataFrame, min_names: int = 5) -> pd.S
 
 
 def prediction_stats(score: pd.DataFrame, close: pd.DataFrame, horizons=HORIZONS) -> dict:
-    """Score predictions. ``score`` is dates x symbols; > 0 means 'own it'."""
+    """Score predictions. ``score`` is dates x symbols; > 0 means 'own it'.
+
+    The edge compares the picks with what the same symbols did on their own
+    over the period ("expected" = each held symbol's own up-rate, weighted by
+    how often it was held). That measures timing skill: always holding a
+    steadier symbol (say SPY, which rises on more days than a single stock)
+    scores zero, as it should. ``market_rate`` is the share of all
+    symbol-days that rose, for reference.
+    """
     score = score.reindex(columns=close.columns).fillna(0.0)
     out = {"days": int(len(score))}
     for h in horizons:
         fwd = forward_returns(close, h).reindex(score.index)
         known = fwd.notna()
+        up = (fwd > 0) & known
         held = (score > 0) & known
         n_all, n_held = int(known.values.sum()), int(held.values.sum())
-        base = float((fwd[known] > 0).values.sum() / n_all) if n_all else float("nan")
-        hit = float((fwd[held] > 0).values.sum() / n_held) if n_held else float("nan")
+        market = float(up.values.sum() / n_all) if n_all else float("nan")
+        own_rate = up.sum() / known.sum().replace(0, np.nan)  # each symbol's own up-rate
+        base = float(np.nansum((held * own_rate).values) / n_held) if n_held else float("nan")
+        hit = float(up.values[held.values].sum() / n_held) if n_held else float("nan")
         avg_held = float(np.nanmean(fwd[held].values)) if n_held else float("nan")
         avg_flat = float(np.nanmean(fwd[known & ~held].values)) if n_all - n_held else float("nan")
         ic = daily_ic(score, fwd)
         ic_t = float(ic.mean() / ic.std() * math.sqrt(len(ic))) if len(ic) > 2 and ic.std() > 0 else float("nan")
         out[f"h{h}"] = {
             "predictions": n_held, "observations": n_all,
-            "hit_rate": _f(hit), "base_rate": _f(base), "edge": _f(hit - base),
+            "held_share": _f(n_held / n_all) if n_all else None,
+            "hit_rate": _f(hit), "base_rate": _f(base), "edge": _f(hit - base), "market_rate": _f(market),
             "avg_return_held": _f(avg_held, 5), "avg_return_not_held": _f(avg_flat, 5),
             "ic_mean": _f(ic.mean() if len(ic) else float("nan")), "ic_t": _f(ic_t, 2), "ic_days": int(len(ic)),
         }
@@ -147,11 +159,16 @@ def _metrics(res) -> dict:
     return {k: _f(v) for k, v in m.items()}
 
 
+LABELS = {"h1": "next day", "h5": "next week", "h20": "next month"}
+
+
 def verdict(is_m: dict, oos_m: dict, oos_pred: dict, strategies: dict | None = None,
-            titles: dict | None = None) -> dict:
+            titles: dict | None = None, years_beating: dict | None = None) -> dict:
     """Plain-language read of the holdout, in two parts: do the results hold
-    up (consistency), and are the day-to-day predictions better than chance
-    (skill)? Deliberately conservative."""
+    up (consistency), and are the predictions better than chance (skill)?
+    Skill counts at the day, week or month horizon, but only with a positive
+    rank correlation and, over several periods, only if most periods beat
+    chance. Deliberately conservative."""
     s_is, s_oos = is_m.get("bot_sharpe") or 0.0, oos_m.get("bot_sharpe") or 0.0
     h1 = oos_pred.get("h1", {})
     edge, ic, ic_t = h1.get("edge") or 0.0, h1.get("ic_mean") or 0.0, h1.get("ic_t") or 0.0
@@ -166,10 +183,23 @@ def verdict(is_m: dict, oos_m: dict, oos_pred: dict, strategies: dict | None = N
         consistency = ("good", f"Risk-adjusted results held up on unseen data (Sharpe {s_oos:.2f} vs {s_is:.2f} in training).")
 
     rates = f"{hit * 100:.1f}% vs a {base * 100:.1f}% base rate" if hit is not None and base is not None else "n/a"
-    if edge >= 0.01 or (ic >= 0.03 and ic_t >= 2):
-        skill = ("good", f"Its picks beat chance: right {rates} on the next day (IC {ic:.2f}).")
+    yb = years_beating or {}
+    skilled = []
+    for h, label in LABELS.items():
+        x = oos_pred.get(h) or {}
+        e, i = x.get("edge"), x.get("ic_mean")
+        if e is None or i is None or x.get("hit_rate") is None:
+            continue
+        beat, n = yb.get(h), yb.get("years")
+        if e >= 0.01 and i > 0.01 and (beat is None or not n or beat * 2 > n):
+            skilled.append((e, h, label, x, beat, n))
+    if skilled:
+        e, h, label, x, beat, n = max(skilled, key=lambda s: s[0])
+        skill = ("good", f"Its picks beat chance over the {label}: right {x['hit_rate'] * 100:.1f}% vs a "
+                         f"{x['base_rate'] * 100:.1f}% base rate (IC {x['ic_mean']:.2f})"
+                         + (f", in {beat} of {n} unseen periods." if n else "."))
     elif edge > -0.01 and ic > -0.02:
-        skill = ("warning", f"Day-to-day predictions are close to chance ({rates}; IC {ic:.2f}). Returns come mostly "
+        skill = ("warning", f"Predictions are close to chance ({rates} on the next day; IC {ic:.2f}). Returns come mostly "
                             "from being invested with less risk, not from picking winners.")
     else:
         skill = ("critical", f"Its picks did worse than chance ({rates}; IC {ic:.2f}).")
@@ -309,9 +339,16 @@ def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec],
         "years": len(reports),
         "years_profitable": int(sum((r["out_of_sample"]["metrics"]["bot_total_return"] or 0) > 0 for r in reports)),
         "years_beating_chance": int(sum((r["out_of_sample"]["predictions"]["h1"]["edge"] or 0) > 0 for r in reports)),
+        "picks_share": oos_p["h1"].get("held_share"),
     }
+    beating = {"years": len(reports)}
+    for h in HORIZONS:
+        beating[f"h{h}"] = int(sum(
+            (r["out_of_sample"]["predictions"][f"h{h}"]["edge"] or 0) > 0
+            and (r["out_of_sample"]["predictions"][f"h{h}"]["ic_mean"] or 0) > 0 for r in reports))
+        summary[f"years_beating_chance_{h}d"] = beating[f"h{h}"]
     titles = {s.id: s.display for s in specs}
-    v = verdict(is_m, oos_m, oos_p, strategies, titles)
+    v = verdict(is_m, oos_m, oos_p, strategies, titles, beating)
     v["note"] = (f"{len(reports)} unseen periods are still a small sample, all from one kind of market; "
                  "treat this as evidence, not proof. Paper results are the real test.")
     return {
@@ -426,12 +463,15 @@ class PredictionLog:
                 continue
             known = fwd.notna()
             held = (score.fillna(0) > 0) & known
+            up = (fwd > 0) & known
             n_all, n_held = int(known.values.sum()), int(held.values.sum())
+            own_rate = up.sum() / known.sum().replace(0, np.nan)  # same fair baseline as the backtest
             ic = daily_ic(score, fwd)
             out[f"h{h}"] = {
                 "days": int(len(score)), "predictions": n_held, "observations": n_all,
-                "hit_rate": _f((fwd[held] > 0).values.sum() / n_held) if n_held else None,
-                "base_rate": _f((fwd[known] > 0).values.sum() / n_all) if n_all else None,
+                "hit_rate": _f(up.values[held.values].sum() / n_held) if n_held else None,
+                "base_rate": _f(np.nansum((held * own_rate).values) / n_held) if n_held else None,
+                "market_rate": _f(up.values.sum() / n_all) if n_all else None,
                 "avg_return_held": _f(np.nanmean(fwd[held].values), 5) if n_held else None,
                 "ic_mean": _f(ic.mean()) if len(ic) else None, "ic_days": int(len(ic)),
             }

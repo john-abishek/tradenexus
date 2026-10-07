@@ -124,7 +124,7 @@ def test_paper_mode_places_tagged_orders_within_budget(world):
     assert spend <= 20_000 * 1.01
     assert all(o.qty * o.limit_price <= 5_000 * 1.01 for o, _ in broker.placed)
     assert summary["budget"] == 20_000
-    assert set(summary["strategies"]) == {"mean_reversion", "learned", "trend", "breakout"}
+    assert set(summary["strategies"]) == {"mean_reversion", "index_core"}
 
 
 def test_next_check_cancels_the_bots_own_pending_orders_only(world):
@@ -194,8 +194,34 @@ def test_close_all_only_touches_the_universe(world):
     assert out["closed"] == ["SPY"] and broker.closed == ["SPY"] and not sup.running
 
 
+def test_presets_switch_strategies_and_sizing(world):
+    sup, _, _ = world
+    info = sup.strategies_info()
+    assert info["preset"] == "accurate" and {p["name"] for p in info["presets"]} == {"accurate", "original"}
+    assert sup.settings.risk.size_by_active and sup.settings.risk.max_index_position == 0.6
+    out = sup.apply_preset("original")
+    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "learned", "trend", "breakout"]
+    assert not sup.settings.risk.size_by_active and sup.settings.risk.max_index_position == 0.15
+    assert sup.strategies_info()["preset"] == "original"
+    assert out["snapshot"] in [s["name"] for s in sup.list_snapshots()]
+    sup.add_strategy({"type": "macd"})
+    assert sup.strategies_info()["preset"] is None  # customised
+    with pytest.raises(KeyError):
+        sup.apply_preset("nope")
+
+
+def test_accurate_mode_holds_a_real_index_core(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    sup.run_check("core")
+    spy = [o for o, _ in broker.placed if o.symbol == "SPY" and o.side == "buy"]
+    # The index core may exceed the 15% single-symbol cap (budget $20k, max order $5k).
+    assert spy and spy[0].qty * spy[0].limit_price > 0.15 * 20_000
+
+
 def test_strategy_management_and_revert(world, tmp_path):
     sup, _, _ = world
+    sup.apply_preset("original")
     added = sup.add_strategy({"type": "macd", "label": "MACD fast", "params": {"fast": 8, "slow": 21}})
     assert added["id"] == "macd_fast" and added["slot"] == 4
     with pytest.raises(ValueError):
@@ -212,7 +238,7 @@ def test_strategy_management_and_revert(world, tmp_path):
 
     sup.stop_trading()
     out = sup.revert(strategies=True, learning=True)
-    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "learned", "trend", "breakout"]
+    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "index_core"]  # factory = accurate mode
     sup.restore_snapshot(out["snapshot"])
     assert "macd_fast" in [s.id for s in sup.state.strategy_specs()]
     # Survives a reload from disk.

@@ -77,6 +77,14 @@ async function openSettings() {
       el('div', { class: 'grid-fields' },
         field('Order type', sel('order_type', c.order_type, [['limit', 'Limit (recommended)'], ['market', 'Market']])),
         field('Limit collar (bps)', n('limit_collar_bps', c.limit_collar_bps, 1, 200, 1), '10 bps = 0.10% through the live price. Unfilled orders are replaced at the next check.')),
+      el('h3', { text: 'Sizing' }),
+      el('label', { class: 'check' }, chk('size_by_active', c.size_by_active),
+        el('span', { text: 'Spread the risk budget over the positions it actually picks (recommended for accurate mode)' })),
+      el('div', { class: 'grid-fields' },
+        field('Max for an index fund (%)', n('max_index_pct', Math.round(c.max_index_pct * 100), 1, 100),
+          'SPY, QQQ, DIA, IWM… are diversified on their own, so they may exceed the per-symbol cap.'),
+        field('Market filter', sel('regime_cut', String(c.regime_cut), [['1', 'Off'], ['0.5', 'Half exposure when SPY is below its 200-day average'], ['0', 'Cash when SPY is below its 200-day average']]),
+          'Tested on 3 unseen years: it didn’t improve results, so it’s off by default.')),
       el('h3', { text: 'Automation' }),
       el('label', { class: 'check' }, chk('auto_learn', c.auto_learn), el('span', { text: 'Learn after every close (retune strategy settings)' })),
       el('label', { class: 'check' }, chk('resume_on_restart', c.resume_on_restart), el('span', { text: 'Resume trading automatically when the service restarts' })),
@@ -84,6 +92,8 @@ async function openSettings() {
   });
   if (!values) return;
   values.max_position_pct = values.max_position_pct / 100;
+  values.max_index_pct = values.max_index_pct / 100;
+  values.regime_cut = Number(values.regime_cut);
   act(() => api('controls', { method: 'PUT', body: values }), 'Settings saved');
 }
 

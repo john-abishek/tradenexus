@@ -50,7 +50,9 @@ def test_prediction_log_scores_against_later_closes(tmp_path):
     again = PredictionLog(str(tmp_path / "p.json"))  # persisted
     ev = again.evaluate(close)
     assert ev["days_recorded"] == 8
-    assert ev["h1"]["days"] == 8 and ev["h1"]["hit_rate"] == 1.0 and ev["h1"]["base_rate"] == 0.5
+    # A always rose, so holding it is right every time but shows no timing skill.
+    assert ev["h1"]["days"] == 8 and ev["h1"]["hit_rate"] == 1.0 and ev["h1"]["base_rate"] == 1.0
+    assert ev["h1"]["edge"] == 0.0 and ev["h1"]["market_rate"] == 0.5
     assert ev["h5"]["days"] == 5  # only days whose 5-day outcome is known (0-4 of 10)
 
 
@@ -62,7 +64,7 @@ def test_holdout_keeps_test_data_out_of_training():
     for key in ("in_sample", "out_of_sample"):
         assert set(rep[key]["predictions"]) >= {"h1", "h5", "calibration"}
     assert rep["verdict"]["level"] in ("good", "warning", "critical")
-    assert set(rep["out_of_sample"]["strategies"]) == {"mean_reversion", "learned", "trend", "breakout"}
+    assert set(rep["out_of_sample"]["strategies"]) == {"mean_reversion", "index_core"}
 
 
 def test_pooled_model_has_no_lookahead_across_symbols():
@@ -135,3 +137,18 @@ def test_live_tracker_has_day_by_day_rows(tmp_path):
     scored = [d for d in daily if not d.get("pending")]
     assert len(scored) == 3 and all(d["picks"] == 2 and d["right"] == 1 and d["hit_rate"] == 0.5 for d in scored)
     assert scored[0]["top"] == ["A", "B"]
+
+
+def test_always_holding_a_steady_symbol_shows_no_skill():
+    """SPY rises on more days than a typical single name; holding it every day
+    must not count as predicting anything."""
+    rng = np.random.default_rng(3)
+    idx = pd.bdate_range("2024-01-01", periods=800)
+    steady = 100 * np.exp(np.cumsum(rng.normal(0.0008, 0.006, 800)))
+    noisy = 100 * np.exp(np.cumsum(rng.normal(0.0, 0.02, (800, 6)), axis=0))
+    close = pd.DataFrame(np.c_[steady, noisy], index=idx, columns=["SPY"] + [f"S{i}" for i in range(6)])
+    always_spy = pd.DataFrame(0.0, index=idx, columns=close.columns)
+    always_spy["SPY"] = 1.0
+    st = prediction_stats(always_spy, close)["h1"]
+    assert st["hit_rate"] > st["market_rate"] + 0.03  # the old comparison would call this skill
+    assert abs(st["edge"]) < 1e-9  # timing edge: none

@@ -23,8 +23,8 @@ SYSTEM_PROMPT = """You are the risk reviewer for an automated, long-only US stoc
 trading bot that trades a paper (simulated) Alpaca account once a day near the close.
 
 The bot runs several strategies, listed with their records in the report (the \
-factory set is trend following, mean reversion, breakout, and a self-retraining \
-logistic model). An ensemble weights them by recent risk-adjusted \
+default set is mean reversion, which buys sharp dips in uptrending symbols, plus \
+an index core that always holds SPY). An ensemble weights them by recent risk-adjusted \
 returns and benches any whose rolling Sharpe falls below a floor. Fixed circuit \
 breakers already halve exposure at a 10% drawdown, go to cash at 20%, and halve \
 exposure after a 3% daily loss.
