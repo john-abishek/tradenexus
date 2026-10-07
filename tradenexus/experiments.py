@@ -26,6 +26,7 @@ class Variant:
     specs: list[StrategySpec]
     settings: Settings
     universe: list[str] | None = None  # None = the configured universe
+    prune: int = 0  # drop up to N symbols that lost money in training (walk-forward)
 
 
 def _plus(specs: list[StrategySpec], *types: str, params: dict | None = None) -> list[StrategySpec]:
@@ -59,6 +60,9 @@ def variants(base: list[StrategySpec], settings: Settings) -> list[Variant]:
     return [
         Variant("Original four", _only("mean_reversion", "learned", "trend", "breakout"), orig),
         Variant("Accurate mode", _only("mean_reversion", "index_core"), full),
+        Variant("Accurate mode, drop 3 worst symbols", _only("mean_reversion", "index_core"), full, prune=3),
+        Variant("Accurate mode, drop 5 worst symbols", _only("mean_reversion", "index_core"), full, prune=5),
+        Variant("Accurate mode, drop every losing symbol", _only("mean_reversion", "index_core"), full, prune=99),
         Variant("Mean reversion only, full sizing", _only("mean_reversion"), full),
         Variant("Dip rotation only, ETF universe, full sizing", _only("dip_rotation"), etfs_full, list(ETF_UNIVERSE)),
         Variant("Dip rotation + mean reversion, full sizing", _only("dip_rotation", "mean_reversion"), full),
@@ -109,7 +113,7 @@ def compare(load_bars, settings: Settings, base_specs: list[StrategySpec] | None
         if only and v.name not in only:
             continue
         progress(f"Testing: {v.name}...")
-        rep = walk_forward_test(bars_for(v.universe), v.settings, v.specs, folds=folds, test_days=test_days)
+        rep = walk_forward_test(bars_for(v.universe), v.settings, v.specs, folds=folds, test_days=test_days, prune=v.prune)
         sm = rep["summary"]
         p = sm["out_of_sample"]["predictions"]
         rows.append({
@@ -136,6 +140,8 @@ def compare(load_bars, settings: Settings, base_specs: list[StrategySpec] | None
                 for f in rep["folds"]
             ],
             "verdict": rep["verdict"]["text"],
+            "dropped": [f.get("dropped", []) for f in rep["folds"]],
+            "symbols": [f.get("symbols", {}) for f in rep["folds"]],
         })
     return rows
 

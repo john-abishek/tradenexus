@@ -234,9 +234,21 @@ def verdict(is_m: dict, oos_m: dict, oos_pred: dict, strategies: dict | None = N
             "note": "One holdout period is a small sample; treat this as evidence, not proof. Paper results are the real test."}
 
 
+def symbol_contributions(res, close: pd.DataFrame) -> pd.Series:
+    """Each symbol's share of the bot's return over a backtest run: the weight
+    held at each close times that symbol's next-day return, summed."""
+    w = res.weights.reindex(columns=close.columns).fillna(0.0)
+    nxt = close.pct_change().shift(-1).reindex(w.index).fillna(0.0)
+    return (w * nxt).sum().sort_values()
+
+
 def holdout_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, holdout_days: int = 252,
-                 warmup: int = 300) -> dict:
-    """Tune on data before the cutoff, freeze, and test on the rest."""
+                 warmup: int = 300, prune: int = 0) -> dict:
+    """Tune on data before the cutoff, freeze, and test on the rest.
+
+    ``prune`` drops up to that many symbols that lost the bot money in the
+    training period (never SPY, the benchmark) before the unseen period runs.
+    The choice uses training data only, so the test stays honest."""
     close = closes(bars)
     dates = close.index
     if len(dates) < warmup + holdout_days + 300:
@@ -250,7 +262,15 @@ def holdout_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, h
         if r.changed:
             params[r.strategy] = r.best
     is_res = run_backtest(train_bars, settings, params=params, specs=specs, start_after=warmup)
+    is_contrib = symbol_contributions(is_res, closes(train_bars))
+    dropped: list[str] = []
+    if prune:
+        losers = [s for s, v in is_contrib.items() if v < 0 and s != "SPY"]
+        dropped = losers[:prune]
+        bars = {s: b for s, b in bars.items() if s not in dropped}
+        close = closes(bars)
     oos_res = run_backtest(bars, settings, params=params, specs=specs, start_after=cut_i - 1)
+    oos_contrib = symbol_contributions(oos_res, close)
 
     is_dates = is_res.conviction.index
     oos_dates = oos_res.conviction.index
@@ -271,6 +291,9 @@ def holdout_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, h
         "train": {"start": str(is_dates[0].date()), "end": str(train_end.date())},
         "test": {"start": str(test_start.date()), "end": str(dates[-1].date())},
         "params": params,
+        "dropped": dropped,
+        "symbols": {s: {"train": _f(is_contrib.get(s), 5), "test": _f(oos_contrib.get(s), 5)}
+                    for s in sorted(set(is_contrib.index) | set(oos_contrib.index))},
         "in_sample": {"metrics": is_m, "predictions": is_pred},
         "out_of_sample": {"metrics": oos_m, "predictions": oos_pred, "strategies": per_strategy,
                           "daily": daily_breakdown(oos_res, close),
@@ -286,7 +309,7 @@ def _mean(values):
     return float(np.mean(vals)) if vals else None
 
 
-def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, folds: int = 3,
+def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec], *, folds: int = 3, prune: int = 0,
                       test_days: int = 252) -> dict:
     """Several holdout tests, one per year, each trained only on data before
     that year. Consistency across years matters more than any single year."""
@@ -297,7 +320,7 @@ def walk_forward_test(bars: Bars, settings: Settings, specs: list[StrategySpec],
         end_i = len(dates) - k * test_days
         fold_bars = truncate(bars, dates[end_i - 1])
         try:
-            reports.append(holdout_test(fold_bars, settings, specs, holdout_days=test_days))
+            reports.append(holdout_test(fold_bars, settings, specs, holdout_days=test_days, prune=prune))
         except ValueError:
             break  # not enough history for an older fold
     if not reports:
