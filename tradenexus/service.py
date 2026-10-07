@@ -368,7 +368,11 @@ def serve(sup: Supervisor, port: int = 8765, open_browser: bool = True, host: st
     auth = Auth(local_token=None if password else (os.environ.get("TRADENEXUS_TOKEN") or secrets.token_urlsafe(24)),
                 password=password, api_token=os.environ.get("TRADENEXUS_TOKEN") or None, allowed_hosts=allowed,
                 secure_cookies=os.environ.get("TRADENEXUS_SECURE_COOKIES", "1" if not local else "0") == "1")
-    server = ThreadingHTTPServer((host, port), make_handler(Api(sup), auth))
+    try:
+        server = ThreadingHTTPServer((host, port), make_handler(Api(sup), auth))
+    except OSError as exc:
+        raise SystemExit(f"Port {port} is already in use ({exc.strerror}). TradeNexus is probably already "
+                         f"running: open http://localhost:{port}, or stop the other copy first.") from None
     sf = session_file()
     if local and auth.local_token:
         try:  # lets tools on this PC (python -m tradenexus oversee) talk to the service

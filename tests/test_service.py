@@ -182,3 +182,18 @@ def test_health_and_accuracy_endpoints(server):
     status, acc = call(port, "GET", "/api/accuracy")
     assert status == 200 and acc["report"] is None and acc["live"]["days_recorded"] == 0
     assert call(port, "POST", "/api/accuracy", {"folds": 9})[0] == 400
+
+
+def test_second_copy_explains_the_port_is_taken(tmp_path, monkeypatch):
+    from tradenexus.service import serve
+
+    monkeypatch.delenv("TRADENEXUS_PASSWORD", raising=False)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    port = sock.getsockname()[1]
+    try:
+        with pytest.raises(SystemExit, match="already running"):
+            serve(None, port=port, open_browser=False)
+    finally:
+        sock.close()
