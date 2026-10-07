@@ -47,6 +47,9 @@ OPEN_STATUSES = {"new", "accepted", "pending_new", "partially_filled", "held", "
                  "pending_replace", "calculated"}
 HISTORY_YEARS = 4.0
 MAX_FAILURES = 3
+RETRY = timedelta(minutes=2)  # how soon a failed check is retried
+PRICE_POLL_OPEN = 5  # seconds between live price refreshes while the market is open
+PRICE_POLL_CLOSED = 60
 
 
 def iso(v):
@@ -91,6 +94,9 @@ class Supervisor:
         self.next_check: datetime | None = None
         self.last_check: datetime | None = None
         self.checked_day: str | None = None
+        self.ok_day: str | None = None  # last New York date with a completed check
+        self._followup = False
+        self._fails: dict[str, int] = {}  # consecutive failures per data source, for backoff
         self.failures = 0
         self.jobs: dict[str, dict] = {}
         self.backtest: dict | None = self._read_json(os.path.join(data_dir, "backtest.json"))
@@ -194,7 +200,7 @@ class Supervisor:
         if self.history_day != today and not self._job_running("history"):
             self._start_job("history", self._load_history_job)
         if self.feed and now >= self._due["quotes"]:
-            self._refresh_quotes(10 if is_open else 60)
+            self._refresh_quotes(PRICE_POLL_OPEN if is_open else PRICE_POLL_CLOSED)
         if now >= self._due["account"]:
             self._refresh_account(15 if (is_open or self.running) else 120)
         if self.running:
@@ -219,9 +225,10 @@ class Supervisor:
                     with self._lock:
                         self.next_check = None
             self._due["clock"] = self._now() + timedelta(seconds=30)
+            self._fails["clock"] = 0
         except Exception as exc:
             self._log_error_once("clock", f"Couldn't read the market clock: {exc}")
-            self._due["clock"] = self._now() + timedelta(seconds=30)
+            self._due["clock"] = self._now() + self._backoff("clock", 30)
 
     def _refresh_quotes(self, every: int) -> None:
         try:
@@ -232,7 +239,16 @@ class Supervisor:
                 self.quotes_at = iso(self._now())
         except Exception as exc:
             self._log_error_once("quotes", f"Couldn't fetch live prices: {exc}")
+            self._due["quotes"] = self._now() + self._backoff("quotes", every)
+            return
+        self._fails["quotes"] = 0
         self._due["quotes"] = self._now() + timedelta(seconds=every)
+
+    def _backoff(self, key: str, every: float) -> timedelta:
+        """Wait longer after each consecutive failure (up to 5 minutes), so an
+        outage or rate limit isn't hammered every few seconds."""
+        n = self._fails[key] = self._fails.get(key, 0) + 1
+        return timedelta(seconds=min(300, every * 2 ** min(n, 6)))
 
     def _session_start(self) -> datetime:
         ny = self.ny_now()
@@ -249,6 +265,9 @@ class Supervisor:
             self._track_fills(orders)
         except Exception as exc:
             self._log_error_once("account", f"Couldn't read the account: {exc}")
+            self._due["account"] = self._now() + self._backoff("account", every)
+            return
+        self._fails["account"] = 0
         self._due["account"] = self._now() + timedelta(seconds=every)
 
     def _track_fills(self, orders: list[dict]) -> None:
@@ -282,7 +301,23 @@ class Supervisor:
             start = start + timedelta(minutes=self.controls.open_delay_minutes)
         return start, last
 
+    def _open_bot_orders(self) -> list[dict]:
+        try:
+            return [o for o in self.broker.orders(open_only=True)
+                    if (o.get("client_order_id") or "").startswith(BOT_PREFIX)]
+        except Exception:
+            return []
+
     def _maybe_check(self, now: datetime, is_open: bool) -> None:
+        """Run a check when one is due.
+
+        near_close (default): one decision CLOSE_CHECK minutes before the close,
+        like the backtest. If paper orders are still unfilled a few minutes
+        later, a follow-up pass cancels and re-sends them at fresh prices.
+        intraday: a decision every interval_minutes.
+        Either way a failed check is retried every RETRY until the cutoff, and
+        a day with no completed check is reported.
+        """
         if not is_open:
             return
         window = self._window()
@@ -290,24 +325,62 @@ class Supervisor:
             return
         start, last = window
         today = self.ny_now().date().isoformat()
-        if self.controls.schedule == "near_close" and self.checked_day == today:
-            with self._lock:
-                self.next_check = None
-            return
         with self._lock:
+            if self.checked_day == today and self.next_check is None:
+                return  # done for today
             if self.next_check is None or self.next_check.astimezone(NY).date().isoformat() != today:
                 self.next_check = max(start, now.astimezone(NY))
+                self._followup = False
+                if self.checked_day != today:
+                    self.failures = 0  # a new trading day starts with a clean slate
             due = self.next_check
-        if now < due or now > last:
+        if now < due:
             return
-        self.run_check("scheduled")
-        interval = timedelta(minutes=self.controls.interval_minutes)
+        if now > last:
+            with self._lock:
+                self.next_check, self.checked_day = None, today
+            if self.ok_day != today:
+                self.log("error", "No check completed today: the cutoff before the close passed first.", "check")
+            return
+
+        if self._followup:
+            unfilled = self._open_bot_orders()
+            if not unfilled:
+                with self._lock:
+                    self.next_check, self.checked_day = None, today
+                self.log("info", "Follow-up not needed: every order from the close check filled.", "check")
+                return
+            summary = self.run_check(f"follow-up: re-sending {len(unfilled)} unfilled order(s)")
+        else:
+            summary = self.run_check("scheduled")
+
+        now_ny = self._now().astimezone(NY)
         with self._lock:
-            nxt = due + interval
-            while nxt <= self._now():
-                nxt += interval
-            self.next_check = nxt if self.controls.schedule == "intraday" and nxt <= last else None
-            self.checked_day = today
+            if summary is None:  # failed: try again soon, but not past the cutoff
+                if self.failures >= MAX_FAILURES:
+                    return  # run_check gave up for today
+                retry = now_ny + RETRY
+                self.next_check = retry if retry <= last else None
+                if self.next_check is None:
+                    self.checked_day = today
+                else:
+                    self.log("warn", f"Retrying the check at {retry:%H:%M} ET.", "check")
+                return
+            self.ok_day = today
+            if self.controls.schedule == "intraday":
+                interval = timedelta(minutes=self.controls.interval_minutes)
+                nxt = due + interval
+                while nxt <= now_ny:
+                    nxt += interval
+                self.next_check = nxt if nxt <= last else None
+            elif not self._followup and self.controls.mode == "paper" and summary.get("orders"):
+                follow = max(now_ny + timedelta(minutes=6), last - timedelta(minutes=5))
+                self.next_check = follow if follow <= last - timedelta(minutes=1) else None
+                self._followup = self.next_check is not None
+            else:
+                self.next_check = None
+            if self.next_check is None:
+                self.checked_day = today
 
     # ------------------------------------------------------------------ trading
 
@@ -410,7 +483,13 @@ class Supervisor:
                 self.log("error", f"Check failed ({self.failures}/{MAX_FAILURES}): {exc}", "error")
                 traceback.print_exc()
                 if self.failures >= MAX_FAILURES:
-                    self.stop_trading(f"{MAX_FAILURES} checks failed in a row")
+                    # A failed check never places orders, so stopping wouldn't make
+                    # anything safer; it would just leave a dead bot. Give up for
+                    # today, raise the alarm, and try again at the next check.
+                    with self._lock:
+                        self.next_check, self.checked_day = None, self.ny_now().date().isoformat()
+                    self.log("error", f"{MAX_FAILURES} checks failed in a row: giving up for today. "
+                                      "Trading stays on and tries again at the next scheduled check.", "check")
                 return None
 
     def _check(self, reason: str) -> dict:
@@ -1016,6 +1095,11 @@ class Supervisor:
                 if window and now.astimezone(NY) > window[0] + grace:
                     if self.last_check is None or now - self.last_check > grace:
                         add("critical", "checks_stalled", "Checks have stopped running during market hours.")
+            if self.running and is_open and self.controls.schedule == "near_close":
+                window = self._window()
+                today = self.ny_now().date().isoformat()
+                if window and now.astimezone(NY) > window[0] + timedelta(minutes=10) and self.ok_day != today:
+                    add("critical", "close_check_missing", "Today's close check hasn't completed yet.")
             if self.running and self.controls.mode == "watch":
                 add("info", "watch_only", "Watch only: orders are logged, not sent.")
             if not self.running and is_open and self.has_keys:

@@ -66,10 +66,16 @@ It reads `.env` itself. Trading is always **stopped** when it starts.
   invested), a maximum per order (bigger changes are split across checks), a
   maximum per symbol, a minimum order, and a cap on orders per day. Orders are
   marketable limit orders a few basis points through the live price by default.
-- **When it trades**: every N minutes through the day, or once near the close
-  (what the backtest models). It waits a few minutes after the open, stops
-  just before the close, and won't reverse a symbol it traded within the
-  cooldown.
+- **When it trades**: it watches live prices every 5 seconds, but by default
+  it **decides once, 20 minutes before the close** (3:40 PM New York), which is
+  exactly what every backtest and accuracy test measured; daily-bar signals
+  flicker if they're re-decided all day. If paper orders are still unfilled
+  a few minutes later, a follow-up pass cancels and re-sends them at fresh
+  prices. A failed check is retried every 2 minutes until just before the
+  close; after three failures in a row it gives up for that day (a failed
+  check never places orders) and the watchdog raises the alarm. You can switch
+  to deciding every N minutes through the day in Trade settings. Failing price
+  or account requests back off instead of hammering Alpaca.
 - **Supervision**: live account, positions, prices, the bot's target for each
   symbol, strategy weights, every order and fill, and a running activity log.
   *Halt* sends it to cash at the next check. *Close all positions* stops it and

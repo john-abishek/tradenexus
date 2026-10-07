@@ -39,7 +39,7 @@ async function startTrading(mode) {
       el('dt', { text: 'Budget' }), el('dd', { text: money(c.capital_usd) }),
       el('dt', { text: 'Max per order' }), el('dd', { text: money(c.max_order_usd) }),
       el('dt', { text: 'Max per symbol' }), el('dd', { text: pct(c.max_position_pct, 0) + ' of budget' }),
-      el('dt', { text: 'Checks' }), el('dd', { text: c.schedule === 'intraday' ? `every ${c.interval_minutes} min while the market is open` : `once, ${c.close_check_minutes} min before the close` }),
+      el('dt', { text: 'Decides' }), el('dd', { text: c.schedule === 'intraday' ? `every ${c.interval_minutes} min while the market is open` : `once, ${c.close_check_minutes} min before the close (plus a follow-up for unfilled orders)` }),
       el('dt', { text: 'Orders' }), el('dd', { text: c.order_type === 'limit' ? `limit, ${c.limit_collar_bps} bps through the live price` : 'market' })),
     S.market.is_open ? null : el('p', { class: 'sub', text: `The market is closed. The first check runs after the open (${fmtET(S.market.next_open, { weekday: 'short' })}).` }),
   ];
@@ -66,8 +66,8 @@ async function openSettings() {
         field('Max orders per day', n('max_orders_per_day', c.max_orders_per_day, 1, 1000), 'A hard stop on activity.')),
       el('h3', { text: 'Timing' }),
       el('div', { class: 'grid-fields' },
-        field('When to check', sel('schedule', c.schedule, [['intraday', 'Through the day'], ['near_close', 'Once, near the close']]),
-          'Near the close is what the backtest models. Through the day reacts to live prices.'),
+        field('When to decide', sel('schedule', c.schedule, [['near_close', 'Once, near the close (recommended)'], ['intraday', 'Through the day']]),
+          'Near the close is what every backtest and accuracy test measured; unfilled orders get one follow-up pass. Prices are watched every 5 seconds either way.'),
         field('Every (minutes)', n('interval_minutes', c.interval_minutes, 1, 390), 'For through-the-day checks.'),
         field('Near-close check (minutes before)', n('close_check_minutes', c.close_check_minutes, 3, 120)),
         field('Wait after the open (minutes)', n('open_delay_minutes', c.open_delay_minutes, 0, 120), 'Skips the noisy first minutes.'),
@@ -170,9 +170,13 @@ function marketLine() {
 function nextLine() {
   const t = S.trading;
   if (!t.running) return '';
-  if (t.next_check) return `Next check ${fmtTime(t.next_check, { second: '2-digit' })} (in ${duration(new Date(t.next_check) - Date.now())})`;
-  if (!S.market.is_open) return 'Waiting for the open';
-  return t.schedule === 'near_close' ? 'Done for today' : 'No more checks today';
+  const label = t.schedule === 'near_close' ? 'Close check' : 'Next check';
+  if (t.next_check) return `${label} ${fmtET(t.next_check)} (in ${duration(new Date(t.next_check) - Date.now())})`;
+  if (!S.market.is_open) {
+    return t.schedule === 'near_close'
+      ? `Close check ${S.controls.close_check_minutes} min before the close` : 'Waiting for the open';
+  }
+  return 'Done for today';
 }
 
 // Only the clock text changes every second; rebuilding would close open menus.

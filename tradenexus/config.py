@@ -97,7 +97,9 @@ class LiveControls:
     # "intraday": re-check every interval_minutes while the market is open.
     # "near_close": check once, close_check_minutes before the close (what the
     # backtest models).
-    schedule: str = "intraday"
+    # near_close is the default: it is what every backtest and accuracy test
+    # measured, and daily-bar signals flicker when re-checked through the day.
+    schedule: str = "near_close"
     interval_minutes: int = 15
     close_check_minutes: int = 20
     # Wait this long after the open before the first trade of the day.

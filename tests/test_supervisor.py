@@ -151,7 +151,7 @@ def test_halt_sells_positions(world):
 
 def test_schedule_waits_for_open_delay_then_repeats(world):
     sup, broker, clock = world
-    sup.controls = sup.controls.updated({"interval_minutes": 15, "open_delay_minutes": 5})
+    sup.controls = sup.controls.updated({"schedule": "intraday", "interval_minutes": 15, "open_delay_minutes": 5})
     clock.t = datetime(2026, 10, 6, 9, 32, tzinfo=NY).astimezone(timezone.utc)
     sup.start_trading("watch")
     sup.tick()
@@ -176,14 +176,101 @@ def test_market_closed_means_no_checks(world):
     assert sup.last_check is None and broker.placed == []
 
 
-def test_repeated_failures_stop_trading(world):
-    sup, broker, _ = world
+def at(clock, sup, h, m, s=0):
+    clock.t = datetime(2026, 10, 6, h, m, s, tzinfo=NY).astimezone(timezone.utc)
+    sup._due["clock"] = clock.t
+    sup.tick()
+
+
+def test_near_close_is_the_default_and_runs_once(world):
+    sup, broker, clock = world
+    assert sup.controls.schedule == "near_close"
+    sup.start_trading("watch")
+    at(clock, sup, 10, 0)
+    assert sup.last_check is None
+    at(clock, sup, 15, 39)
+    assert sup.last_check is None
+    at(clock, sup, 15, 40)
+    assert sup.last_check is not None and sup.ok_day == "2026-10-06"
+    first = sup.last_check
+    at(clock, sup, 15, 50)
+    at(clock, sup, 15, 57)
+    assert sup.last_check == first  # watch mode: no follow-up, one decision a day
+    assert broker.placed == []
+
+
+def test_near_close_follow_up_resends_unfilled_orders(world):
+    sup, broker, clock = world
+    sup.start_trading("paper")
+    at(clock, sup, 15, 40)
+    first_batch = len(broker.placed)
+    assert first_batch and sup._followup
+    assert sup.next_check == datetime(2026, 10, 6, 15, 53, tzinfo=NY)
+    at(clock, sup, 15, 53)  # the fake broker never fills, so the follow-up runs
+    assert len(broker.cancelled) >= first_batch  # stale orders cancelled first
+    assert len(broker.placed) > first_batch
+    assert any("follow-up" in (sup.last_decision or {}).get("reason", "") for _ in [0])
+    at(clock, sup, 15, 56)
+    assert sup.next_check is None and sup.checked_day == "2026-10-06"
+
+
+def test_follow_up_skipped_when_everything_filled(world):
+    sup, broker, clock = world
+    sup.start_trading("paper")
+    at(clock, sup, 15, 40)
+    for o in broker._orders:
+        o["status"] = "filled"
+    placed = len(broker.placed)
+    at(clock, sup, 15, 53)
+    assert len(broker.placed) == placed
+    assert any("Follow-up not needed" in e["message"] for e in sup.events)
+
+
+def test_failed_check_is_retried_then_given_up_for_the_day(world):
+    sup, broker, clock = world
     sup.start_trading("paper")
     broker.fail = True
-    for _ in range(3):
-        sup.run_check("test")
-    assert not sup.running
-    assert any("3 checks failed" in e["message"] for e in sup.events)
+    at(clock, sup, 15, 40)
+    assert sup.failures == 1 and sup.next_check == datetime(2026, 10, 6, 15, 42, tzinfo=NY)
+    at(clock, sup, 15, 42)
+    at(clock, sup, 15, 44)
+    assert sup.failures == 3 and sup.next_check is None
+    assert sup.running  # a failed check sends nothing, so trading stays on for tomorrow
+    assert any("giving up for today" in e["message"] for e in sup.events)
+    assert sup.health()["level"] == "critical"
+
+
+def test_retry_recovers_within_the_window(world):
+    sup, broker, clock = world
+    sup.start_trading("watch")
+    broker.fail = True
+    at(clock, sup, 15, 40)
+    broker.fail = False
+    at(clock, sup, 15, 42)
+    assert sup.ok_day == "2026-10-06" and sup.failures == 0
+
+
+def test_too_late_for_a_check_is_reported(world):
+    sup, broker, clock = world
+    sup.start_trading("watch")
+    at(clock, sup, 15, 59)
+    assert sup.last_check is None
+    assert any("No check completed today" in e["message"] for e in sup.events)
+
+
+def test_failing_price_feed_backs_off(world):
+    sup, broker, clock = world
+
+    class Down:
+        def snapshots(self, symbols):
+            raise RuntimeError("429 too many requests")
+
+    sup.feed = Down()
+    waits = []
+    for _ in range(4):
+        sup._refresh_quotes(5)
+        waits.append((sup._due["quotes"] - clock.t).total_seconds())
+    assert waits == sorted(waits) and waits[-1] > waits[0] * 4
 
 
 def test_close_all_only_touches_the_universe(world):
@@ -288,6 +375,7 @@ def test_watchdog_reports_problems(world):
 
 def test_watchdog_notices_stalled_checks_and_stuck_orders(world):
     sup, broker, clock = world
+    sup.controls = sup.controls.updated({"schedule": "intraday"})
     sup.start_trading("paper")
     sup._refresh_clock()
     sup._refresh_quotes(10)
@@ -338,3 +426,13 @@ def test_daily_stats_combine_equity_and_bot_orders(world):
     assert today["profit_loss"] == 250.0
     assert today["orders"] == len(broker.placed) and today["filled"] == 1
     assert today["bought"] + today["sold"] == broker._orders[0]["qty"] * 100.0
+
+
+
+def test_watchdog_flags_a_missing_close_check(world):
+    sup, broker, clock = world
+    sup.start_trading("watch")
+    sup.next_check = datetime(2026, 10, 6, 16, 30, tzinfo=NY)  # pretend the scheduler is stuck
+    at(clock, sup, 15, 52)
+    sup._refresh_quotes(5)
+    assert codes(sup).get("close_check_missing") == "critical"
