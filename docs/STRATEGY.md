@@ -1,5 +1,28 @@
 # Strategy plan
 
+> **Update (Oct 2026): accurate mode is now the default.** A walk-forward test
+> on three unseen years (each trained only on earlier data) showed the four
+> strategies below picked no better than chance (their picks rose slightly
+> less often than the same symbols did anyway, at the next-day, next-week and
+> next-month horizons). Of the alternatives tested the same way, one held up:
+> **mean reversion plus an index core** (always hold SPY; buy sharp dips in
+> uptrending symbols around it), with the risk budget spread over the
+> positions actually held and index funds allowed up to 60% of the budget.
+> Its picks beat chance over the next week in 2 of 3 years (+1.9, −1.1 and
+> +6.6 points over each symbol's own up-rate; rank IC 0.04). Next day: +1.4 on
+> average, mostly from the latest year; roughly even at one month.
+> Sharpe 1.48, worst drawdown 6.5%. (An earlier version of the test compared
+> picks with the whole universe's up-rate, which credits simply holding SPY;
+> the timing comparison fixes that.) It earned
+> less than the original four in the 2023–26 bull market (+14% vs +19% a year),
+> because it is selective. The original four remain available as a preset.
+> Reproduce with `python -m tradenexus experiment` and `python -m tradenexus accuracy`.
+>
+> What didn't help on unseen data: a cross-sectional model (absolute or
+> relative target), a 200-day market regime filter, Bollinger reversion,
+> monthly momentum rotation (on the 20 symbols and on a 41-ETF universe),
+> and a selective dip rotation on its own.
+
 ## What the bot trades
 
 US stocks and ETFs on Alpaca, **long only** (it never shorts and never uses

@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from datetime import date, datetime, timezone
 
 import pandas as pd
 
-from .config import Settings, load_dotenv
+from .config import Settings, apply_risk_controls, load_dotenv
 from .data import closes, load_alpaca_bars, synthetic_bars
 from .engine import Decision, decide
 from .state import BotState, now_iso, open_store
@@ -87,6 +88,7 @@ def cmd_trade(args, settings: Settings) -> int:
         print("LIVE TRADING is unlocked. Real money is at risk.", file=sys.stderr)
     store = open_store(settings)
     state = store.load()
+    apply_risk_controls(settings.risk, state.controls)
     broker = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, paper=settings.paper)
     if not broker.market_open() and not args.force:
         print("Market is closed; nothing to do. Use --force to run anyway.")
@@ -131,6 +133,7 @@ def cmd_learn(args, settings: Settings) -> int:
 
     store = open_store(settings)
     state = store.load()
+    apply_risk_controls(settings.risk, state.controls)
     bars = _load_bars(settings)
 
     # 1. Retune strategy parameters on recent history.
@@ -181,7 +184,9 @@ def cmd_backtest(args, settings: Settings) -> int:
         bars = synthetic_bars(settings.universe, days=args.days)
     else:
         bars = _load_bars(settings, years=args.years)
-    result = run_backtest(bars, settings, retune_every=args.retune_every or None)
+    state = open_store(settings).load()
+    apply_risk_controls(settings.risk, state.controls)
+    result = run_backtest(bars, settings, retune_every=args.retune_every or None, specs=state.strategy_specs())
     metrics = result.metrics()
     print(json.dumps({k: round(v, 4) for k, v in metrics.items()}, indent=2))
     if result.tune_log:
@@ -208,6 +213,68 @@ def cmd_resume(args, settings: Settings) -> int:
     return 0
 
 
+def cmd_accuracy(args, settings: Settings) -> int:
+    """Holdout test: tune on the past, freeze, and score on unseen months."""
+    import os
+
+    from .accuracy import format_report, format_walk_forward, holdout_test, walk_forward_test
+    from .strategies import load_plugins
+
+    load_plugins("custom_strategies")
+    state = open_store(settings).load()
+    specs = state.strategy_specs()
+    apply_risk_controls(settings.risk, state.controls)
+    holdout = int(args.holdout_months * 21)
+    if args.synthetic or not settings.alpaca_key:
+        bars = synthetic_bars(settings.universe, days=args.days)
+    else:
+        bars = _load_bars(settings, years=args.years)
+    if args.folds > 1:
+        report = walk_forward_test(bars, settings, specs, folds=args.folds, test_days=holdout)
+        print(format_walk_forward(report))
+    else:
+        report = holdout_test(bars, settings, specs, holdout_days=holdout)
+        print(format_report(report))
+    if args.out:
+        os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(report, f)
+    return 0
+
+
+def cmd_experiment(args, settings: Settings) -> int:
+    """Compare accuracy improvements on the same unseen years."""
+    from .experiments import compare, format_table
+    from .strategies import load_plugins
+
+    load_plugins("custom_strategies")
+    from dataclasses import replace
+
+    specs = open_store(settings).load().strategy_specs()
+
+    def load(universe):
+        if args.synthetic or not settings.alpaca_key:
+            return synthetic_bars(universe, days=args.days)
+        bars = _load_bars(replace(settings, universe=universe), years=args.years)
+        missing = sorted(set(universe) - set(bars))
+        if missing:
+            print(f"  (no data for {', '.join(missing)})")
+        return bars
+
+    rows = compare(load, settings, specs, folds=args.folds, only=args.only or None)
+    print(format_table(rows))
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(rows, f, indent=1)
+    return 0
+
+
+def cmd_oversee(args, settings: Settings) -> int:
+    from .oversee import run
+
+    return run(url=args.url, watch=args.watch, interval=args.interval)
+
+
 def cmd_serve(args, settings: Settings) -> int:
     """Run the live service: real-time prices, supervised trading, dashboard."""
     import os
@@ -232,7 +299,7 @@ def cmd_serve(args, settings: Settings) -> int:
     sup = Supervisor(settings, open_store(settings), broker=broker, feed=feed, feed_name=feed_name,
                      data_dir=os.path.dirname(settings.state_path) or ".", echo=True)
     sup.plugin_problems = problems
-    serve(sup, port=args.port, open_browser=not args.no_browser)
+    serve(sup, port=args.port, open_browser=not args.no_browser, host=args.host)
     return 0
 
 
@@ -241,7 +308,13 @@ def cmd_status(args, settings: Settings) -> int:
     return 0
 
 
+DOTENV_COMMANDS = ("serve", "accuracy", "experiment", "oversee")
+
+
 def main(argv=None) -> int:
+    first = (argv if argv is not None else sys.argv[1:])[:1]
+    if first and first[0] in DOTENV_COMMANDS:
+        load_dotenv(".env")  # before the parser, so PORT / TRADENEXUS_HOST defaults see it
     parser = argparse.ArgumentParser(prog="tradenexus")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -268,15 +341,39 @@ def main(argv=None) -> int:
     p = sub.add_parser("status", help="print the saved state")
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser("accuracy", help="holdout test: train on the past, score on months the bot never saw")
+    p.add_argument("--holdout-months", type=float, default=12, help="length of each unseen test period")
+    p.add_argument("--folds", type=int, default=3, help="number of unseen test periods (1 = single holdout)")
+    p.add_argument("--years", type=float, default=8.0)
+    p.add_argument("--synthetic", action="store_true")
+    p.add_argument("--days", type=int, default=1800, help="days of synthetic data")
+    p.add_argument("--out", help="also write the full report as JSON")
+    p.set_defaults(func=cmd_accuracy)
+
+    p = sub.add_parser("experiment", help="compare accuracy improvements on the same unseen years")
+    p.add_argument("--years", type=float, default=8.0)
+    p.add_argument("--folds", type=int, default=3, help="number of unseen test years")
+    p.add_argument("--only", nargs="*", help="only these variant names")
+    p.add_argument("--synthetic", action="store_true")
+    p.add_argument("--days", type=int, default=2200, help="days of synthetic data")
+    p.add_argument("--out", help="also write the results as JSON")
+    p.set_defaults(func=cmd_experiment)
+
     p = sub.add_parser("serve", help="run the live service and dashboard (real-time prices, supervised trading)")
-    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8765)))
+    p.add_argument("--host", default=os.environ.get("TRADENEXUS_HOST", "127.0.0.1"),
+                   help="127.0.0.1 (this PC only) or 0.0.0.0 for the cloud (needs TRADENEXUS_PASSWORD)")
     p.add_argument("--no-browser", action="store_true", help="don't open the dashboard automatically")
     p.add_argument("--plugins", default="custom_strategies", help="folder of custom strategy files")
     p.set_defaults(func=cmd_serve)
 
+    p = sub.add_parser("oversee", help="health report from a running service (add --watch to follow it)")
+    p.add_argument("--url", help="service URL (default: the local service on this PC)")
+    p.add_argument("--watch", action="store_true", help="keep following events and health changes")
+    p.add_argument("--interval", type=float, default=15, help="seconds between polls with --watch")
+    p.set_defaults(func=cmd_oversee)
+
     args = parser.parse_args(argv)
-    if args.command == "serve":
-        load_dotenv(".env")
     return args.func(args, Settings.from_env())
 
 

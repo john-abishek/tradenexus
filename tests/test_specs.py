@@ -2,16 +2,29 @@ import pytest
 
 from tradenexus.learner import compute_signals
 from tradenexus.strategies import (
-    CATALOG, StrategySpec, build, coerce_params, default_specs, free_slot, load_plugins, new_id, specs_from_state,
+    CATALOG, DEFAULT_TYPES, StrategySpec, build, coerce_params, default_specs, free_slot, load_plugins, new_id,
+    specs_from_state,
 )
 
 
-def test_default_build_is_the_factory_four():
-    assert [s.name for s in build()] == ["mean_reversion", "learned", "trend", "breakout"]
+def test_default_build_is_accurate_mode():
+    assert [s.name for s in build()] == ["mean_reversion", "index_core"]
+
+
+def test_presets_are_valid():
+    from tradenexus.config import LiveControls
+    from tradenexus.strategies import PRESETS
+
+    assert set(PRESETS) == {"accurate", "original"}
+    assert PRESETS["accurate"]["types"] == DEFAULT_TYPES
+    for p in PRESETS.values():
+        assert all(t in CATALOG for t in p["types"])
+        LiveControls().updated(p["controls"])  # valid settings
 
 
 def test_two_copies_of_one_type_keep_separate_records(bars):
-    specs = default_specs() + [StrategySpec(id="trend_fast", type="trend", params={"fast": 10, "slow": 100}, slot=4)]
+    specs = [StrategySpec(id="trend", type="trend", slot=0),
+             StrategySpec(id="trend_fast", type="trend", params={"fast": 10, "slow": 100}, slot=4)]
     strategies = build({"trend_fast": {"fast": 20}}, specs)
     names = [s.name for s in strategies]
     assert names.count("trend") == 1 and "trend_fast" in names
@@ -37,10 +50,10 @@ def test_coerce_params():
 
 def test_ids_and_slots():
     specs = default_specs()
-    assert new_id(specs, "Trend") == "trend_2"
+    assert new_id(specs, "Mean reversion") == "mean_reversion_2"
     assert new_id(specs, "My MACD!") == "my_macd"
     assert new_id(specs, "123") == "s_123"
-    assert free_slot(specs) == 4
+    assert free_slot(specs) == 2
     # Old saved state without slots gets distinct ones.
     loaded = specs_from_state([{"id": "a", "type": "trend"}, {"id": "b", "type": "macd"}, {"id": "c", "type": "gone"}])
     assert [s.id for s in loaded] == ["a", "b"] and len({s.slot for s in loaded}) == 2

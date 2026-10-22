@@ -1,0 +1,15 @@
+# For a plain VPS:  docker compose up -d --build
+# Put the secrets in a .env file next to this one (see docs/CLOUD.md), and put
+# an HTTPS proxy (e.g. Caddy) in front; the port is only bound to localhost.
+services:
+  tradenexus:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TRADENEXUS_HOST: 0.0.0.0
+      TRADENEXUS_STATE_PATH: /data/state.json
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8765:8765"

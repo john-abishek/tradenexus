@@ -68,6 +68,10 @@ class FakeBroker:
     def close_position(self, sym):
         self.closed.append(sym)
 
+    def portfolio_history(self, days=30):
+        return [{"date": "2026-10-05", "equity": 100_000.0, "profit_loss": 0.0, "profit_loss_pct": 0.0},
+                {"date": "2026-10-06", "equity": 100_250.0, "profit_loss": 250.0, "profit_loss_pct": 0.0025}]
+
 
 class FakeFeed:
     def __init__(self, history, clock):
@@ -120,7 +124,7 @@ def test_paper_mode_places_tagged_orders_within_budget(world):
     assert spend <= 20_000 * 1.01
     assert all(o.qty * o.limit_price <= 5_000 * 1.01 for o, _ in broker.placed)
     assert summary["budget"] == 20_000
-    assert set(summary["strategies"]) == {"mean_reversion", "learned", "trend", "breakout"}
+    assert set(summary["strategies"]) == {"mean_reversion", "index_core"}
 
 
 def test_next_check_cancels_the_bots_own_pending_orders_only(world):
@@ -147,7 +151,7 @@ def test_halt_sells_positions(world):
 
 def test_schedule_waits_for_open_delay_then_repeats(world):
     sup, broker, clock = world
-    sup.controls = sup.controls.updated({"interval_minutes": 15, "open_delay_minutes": 5})
+    sup.controls = sup.controls.updated({"schedule": "intraday", "interval_minutes": 15, "open_delay_minutes": 5})
     clock.t = datetime(2026, 10, 6, 9, 32, tzinfo=NY).astimezone(timezone.utc)
     sup.start_trading("watch")
     sup.tick()
@@ -172,14 +176,101 @@ def test_market_closed_means_no_checks(world):
     assert sup.last_check is None and broker.placed == []
 
 
-def test_repeated_failures_stop_trading(world):
-    sup, broker, _ = world
+def at(clock, sup, h, m, s=0):
+    clock.t = datetime(2026, 10, 6, h, m, s, tzinfo=NY).astimezone(timezone.utc)
+    sup._due["clock"] = clock.t
+    sup.tick()
+
+
+def test_near_close_is_the_default_and_runs_once(world):
+    sup, broker, clock = world
+    assert sup.controls.schedule == "near_close"
+    sup.start_trading("watch")
+    at(clock, sup, 10, 0)
+    assert sup.last_check is None
+    at(clock, sup, 15, 39)
+    assert sup.last_check is None
+    at(clock, sup, 15, 40)
+    assert sup.last_check is not None and sup.ok_day == "2026-10-06"
+    first = sup.last_check
+    at(clock, sup, 15, 50)
+    at(clock, sup, 15, 57)
+    assert sup.last_check == first  # watch mode: no follow-up, one decision a day
+    assert broker.placed == []
+
+
+def test_near_close_follow_up_resends_unfilled_orders(world):
+    sup, broker, clock = world
+    sup.start_trading("paper")
+    at(clock, sup, 15, 40)
+    first_batch = len(broker.placed)
+    assert first_batch and sup._followup
+    assert sup.next_check == datetime(2026, 10, 6, 15, 53, tzinfo=NY)
+    at(clock, sup, 15, 53)  # the fake broker never fills, so the follow-up runs
+    assert len(broker.cancelled) >= first_batch  # stale orders cancelled first
+    assert len(broker.placed) > first_batch
+    assert any("follow-up" in (sup.last_decision or {}).get("reason", "") for _ in [0])
+    at(clock, sup, 15, 56)
+    assert sup.next_check is None and sup.checked_day == "2026-10-06"
+
+
+def test_follow_up_skipped_when_everything_filled(world):
+    sup, broker, clock = world
+    sup.start_trading("paper")
+    at(clock, sup, 15, 40)
+    for o in broker._orders:
+        o["status"] = "filled"
+    placed = len(broker.placed)
+    at(clock, sup, 15, 53)
+    assert len(broker.placed) == placed
+    assert any("Follow-up not needed" in e["message"] for e in sup.events)
+
+
+def test_failed_check_is_retried_then_given_up_for_the_day(world):
+    sup, broker, clock = world
     sup.start_trading("paper")
     broker.fail = True
-    for _ in range(3):
-        sup.run_check("test")
-    assert not sup.running
-    assert any("3 checks failed" in e["message"] for e in sup.events)
+    at(clock, sup, 15, 40)
+    assert sup.failures == 1 and sup.next_check == datetime(2026, 10, 6, 15, 42, tzinfo=NY)
+    at(clock, sup, 15, 42)
+    at(clock, sup, 15, 44)
+    assert sup.failures == 3 and sup.next_check is None
+    assert sup.running  # a failed check sends nothing, so trading stays on for tomorrow
+    assert any("giving up for today" in e["message"] for e in sup.events)
+    assert sup.health()["level"] == "critical"
+
+
+def test_retry_recovers_within_the_window(world):
+    sup, broker, clock = world
+    sup.start_trading("watch")
+    broker.fail = True
+    at(clock, sup, 15, 40)
+    broker.fail = False
+    at(clock, sup, 15, 42)
+    assert sup.ok_day == "2026-10-06" and sup.failures == 0
+
+
+def test_too_late_for_a_check_is_reported(world):
+    sup, broker, clock = world
+    sup.start_trading("watch")
+    at(clock, sup, 15, 59)
+    assert sup.last_check is None
+    assert any("No check completed today" in e["message"] for e in sup.events)
+
+
+def test_failing_price_feed_backs_off(world):
+    sup, broker, clock = world
+
+    class Down:
+        def snapshots(self, symbols):
+            raise RuntimeError("429 too many requests")
+
+    sup.feed = Down()
+    waits = []
+    for _ in range(4):
+        sup._refresh_quotes(5)
+        waits.append((sup._due["quotes"] - clock.t).total_seconds())
+    assert waits == sorted(waits) and waits[-1] > waits[0] * 4
 
 
 def test_close_all_only_touches_the_universe(world):
@@ -190,8 +281,34 @@ def test_close_all_only_touches_the_universe(world):
     assert out["closed"] == ["SPY"] and broker.closed == ["SPY"] and not sup.running
 
 
+def test_presets_switch_strategies_and_sizing(world):
+    sup, _, _ = world
+    info = sup.strategies_info()
+    assert info["preset"] == "accurate" and {p["name"] for p in info["presets"]} == {"accurate", "original"}
+    assert sup.settings.risk.size_by_active and sup.settings.risk.max_index_position == 0.6
+    out = sup.apply_preset("original")
+    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "learned", "trend", "breakout"]
+    assert not sup.settings.risk.size_by_active and sup.settings.risk.max_index_position == 0.15
+    assert sup.strategies_info()["preset"] == "original"
+    assert out["snapshot"] in [s["name"] for s in sup.list_snapshots()]
+    sup.add_strategy({"type": "macd"})
+    assert sup.strategies_info()["preset"] is None  # customised
+    with pytest.raises(KeyError):
+        sup.apply_preset("nope")
+
+
+def test_accurate_mode_holds_a_real_index_core(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    sup.run_check("core")
+    spy = [o for o, _ in broker.placed if o.symbol == "SPY" and o.side == "buy"]
+    # The index core may exceed the 15% single-symbol cap (budget $20k, max order $5k).
+    assert spy and spy[0].qty * spy[0].limit_price > 0.15 * 20_000
+
+
 def test_strategy_management_and_revert(world, tmp_path):
     sup, _, _ = world
+    sup.apply_preset("original")
     added = sup.add_strategy({"type": "macd", "label": "MACD fast", "params": {"fast": 8, "slow": 21}})
     assert added["id"] == "macd_fast" and added["slot"] == 4
     with pytest.raises(ValueError):
@@ -208,7 +325,7 @@ def test_strategy_management_and_revert(world, tmp_path):
 
     sup.stop_trading()
     out = sup.revert(strategies=True, learning=True)
-    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "learned", "trend", "breakout"]
+    assert [s.id for s in sup.state.strategy_specs()] == ["mean_reversion", "index_core"]  # factory = accurate mode
     sup.restore_snapshot(out["snapshot"])
     assert "macd_fast" in [s.id for s in sup.state.strategy_specs()]
     # Survives a reload from disk.
@@ -235,3 +352,87 @@ def test_learn_job_updates_state(world):
     sup, _, _ = world
     sup._learn_job()
     assert sup.state.last_tune
+
+
+def codes(sup):
+    return {i["code"]: i["level"] for i in sup.health()["issues"]}
+
+
+def test_watchdog_reports_problems(world):
+    sup, broker, clock = world
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup._refresh_account(15)
+    assert sup.health()["level"] == "ok"
+    sup.start_trading("watch")
+    assert codes(sup)["watch_only"] == "info"
+    sup.set_halt(True)
+    sup.failures = 2
+    c = codes(sup)
+    assert c["halted"] == "warning" and c["check_failed"] == "critical"
+    assert sup.health()["level"] == "critical"
+
+
+def test_watchdog_notices_stalled_checks_and_stuck_orders(world):
+    sup, broker, clock = world
+    sup.controls = sup.controls.updated({"schedule": "intraday"})
+    sup.start_trading("paper")
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup.run_check("first")
+    clock.t = clock.t + timedelta(minutes=50)  # no check for 50 minutes while open
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup._refresh_account(15)
+    c = codes(sup)
+    assert c["checks_stalled"] == "critical"
+    assert c["unfilled"] == "warning"  # the first check's orders are still open
+
+
+def test_watchdog_logs_new_and_resolved_issues(world):
+    sup, _, _ = world
+    sup._refresh_clock()
+    sup._refresh_quotes(10)
+    sup._refresh_account(15)
+    sup.failures = 1
+    sup._watchdog()
+    sup.failures = 0
+    sup._watchdog()
+    msgs = [e["message"] for e in sup.events if e["kind"] == "watchdog"]
+    assert any("check(s) in a row failed" in m for m in msgs)
+    assert any("resolved" in m for m in msgs)
+
+
+def test_checks_record_predictions(world):
+    sup, _, _ = world
+    sup.start_trading("watch")
+    sup.run_check("test")
+    day = sup.ny_now().date().isoformat()
+    snap = sup.predictions.days[day]
+    assert snap["mode"] == "watch" and set(snap["symbols"]) == set(SYMBOLS)
+    assert all(v["price"] > 0 for v in snap["symbols"].values())
+
+
+def test_daily_stats_combine_equity_and_bot_orders(world):
+    sup, broker, _ = world
+    sup.start_trading("paper")
+    sup.run_check("test")
+    broker._orders[0]["status"] = "filled"
+    broker._orders[0]["filled_qty"] = broker._orders[0]["qty"]
+    broker._orders[0]["filled_avg_price"] = 100.0
+    days = sup.daily_stats(30)["days"]
+    assert [d["date"] for d in days] == ["2026-10-06", "2026-10-05"]
+    today = days[0]
+    assert today["profit_loss"] == 250.0
+    assert today["orders"] == len(broker.placed) and today["filled"] == 1
+    assert today["bought"] + today["sold"] == broker._orders[0]["qty"] * 100.0
+
+
+
+def test_watchdog_flags_a_missing_close_check(world):
+    sup, broker, clock = world
+    sup.start_trading("watch")
+    sup.next_check = datetime(2026, 10, 6, 16, 30, tzinfo=NY)  # pretend the scheduler is stuck
+    at(clock, sup, 15, 52)
+    sup._refresh_quotes(5)
+    assert codes(sup).get("close_check_missing") == "critical"

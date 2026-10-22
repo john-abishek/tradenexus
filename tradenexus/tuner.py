@@ -16,7 +16,7 @@ from . import indicators as ind
 from .config import LearningConfig
 from .data import closes as closes_of
 from .learner import strategy_returns
-from .strategies import StrategySpec, default_specs
+from .strategies import StrategySpec, default_specs, exposures
 
 
 @dataclass
@@ -34,7 +34,7 @@ WARMUP = 250
 
 def _score(cls, params: dict, bars, close: pd.DataFrame, valid_days: int) -> tuple[float, float]:
     strat = cls(**params)
-    signals = {"s": pd.DataFrame({s: strat.exposure(b) for s, b in bars.items()}).fillna(0.0)}
+    signals = {"s": exposures(strat, bars)}
     rets = strategy_returns(signals, close)["s"]
     train, valid = rets.iloc[WARMUP:-valid_days], rets.iloc[-valid_days:]
     return ind.sharpe(train), ind.sharpe(valid)

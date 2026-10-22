@@ -39,7 +39,7 @@ async function startTrading(mode) {
       el('dt', { text: 'Budget' }), el('dd', { text: money(c.capital_usd) }),
       el('dt', { text: 'Max per order' }), el('dd', { text: money(c.max_order_usd) }),
       el('dt', { text: 'Max per symbol' }), el('dd', { text: pct(c.max_position_pct, 0) + ' of budget' }),
-      el('dt', { text: 'Checks' }), el('dd', { text: c.schedule === 'intraday' ? `every ${c.interval_minutes} min while the market is open` : `once, ${c.close_check_minutes} min before the close` }),
+      el('dt', { text: 'Decides' }), el('dd', { text: c.schedule === 'intraday' ? `every ${c.interval_minutes} min while the market is open` : `once, ${c.close_check_minutes} min before the close (plus a follow-up for unfilled orders)` }),
       el('dt', { text: 'Orders' }), el('dd', { text: c.order_type === 'limit' ? `limit, ${c.limit_collar_bps} bps through the live price` : 'market' })),
     S.market.is_open ? null : el('p', { class: 'sub', text: `The market is closed. The first check runs after the open (${fmtET(S.market.next_open, { weekday: 'short' })}).` }),
   ];
@@ -66,8 +66,8 @@ async function openSettings() {
         field('Max orders per day', n('max_orders_per_day', c.max_orders_per_day, 1, 1000), 'A hard stop on activity.')),
       el('h3', { text: 'Timing' }),
       el('div', { class: 'grid-fields' },
-        field('When to check', sel('schedule', c.schedule, [['intraday', 'Through the day'], ['near_close', 'Once, near the close']]),
-          'Near the close is what the backtest models. Through the day reacts to live prices.'),
+        field('When to decide', sel('schedule', c.schedule, [['near_close', 'Once, near the close (recommended)'], ['intraday', 'Through the day']]),
+          'Near the close is what every backtest and accuracy test measured; unfilled orders get one follow-up pass. Prices are watched every 5 seconds either way.'),
         field('Every (minutes)', n('interval_minutes', c.interval_minutes, 1, 390), 'For through-the-day checks.'),
         field('Near-close check (minutes before)', n('close_check_minutes', c.close_check_minutes, 3, 120)),
         field('Wait after the open (minutes)', n('open_delay_minutes', c.open_delay_minutes, 0, 120), 'Skips the noisy first minutes.'),
@@ -77,6 +77,14 @@ async function openSettings() {
       el('div', { class: 'grid-fields' },
         field('Order type', sel('order_type', c.order_type, [['limit', 'Limit (recommended)'], ['market', 'Market']])),
         field('Limit collar (bps)', n('limit_collar_bps', c.limit_collar_bps, 1, 200, 1), '10 bps = 0.10% through the live price. Unfilled orders are replaced at the next check.')),
+      el('h3', { text: 'Sizing' }),
+      el('label', { class: 'check' }, chk('size_by_active', c.size_by_active),
+        el('span', { text: 'Spread the risk budget over the positions it actually picks (recommended for accurate mode)' })),
+      el('div', { class: 'grid-fields' },
+        field('Max for an index fund (%)', n('max_index_pct', Math.round(c.max_index_pct * 100), 1, 100),
+          'SPY, QQQ, DIA, IWM… are diversified on their own, so they may exceed the per-symbol cap.'),
+        field('Market filter', sel('regime_cut', String(c.regime_cut), [['1', 'Off'], ['0.5', 'Half exposure when SPY is below its 200-day average'], ['0', 'Cash when SPY is below its 200-day average']]),
+          'Tested on 3 unseen years: it didn’t improve results, so it’s off by default.')),
       el('h3', { text: 'Automation' }),
       el('label', { class: 'check' }, chk('auto_learn', c.auto_learn), el('span', { text: 'Learn after every close (retune strategy settings)' })),
       el('label', { class: 'check' }, chk('resume_on_restart', c.resume_on_restart), el('span', { text: 'Resume trading automatically when the service restarts' })),
@@ -84,6 +92,8 @@ async function openSettings() {
   });
   if (!values) return;
   values.max_position_pct = values.max_position_pct / 100;
+  values.max_index_pct = values.max_index_pct / 100;
+  values.regime_cut = Number(values.regime_cut);
   act(() => api('controls', { method: 'PUT', body: values }), 'Settings saved');
 }
 
@@ -160,9 +170,13 @@ function marketLine() {
 function nextLine() {
   const t = S.trading;
   if (!t.running) return '';
-  if (t.next_check) return `Next check ${fmtTime(t.next_check, { second: '2-digit' })} (in ${duration(new Date(t.next_check) - Date.now())})`;
-  if (!S.market.is_open) return 'Waiting for the open';
-  return t.schedule === 'near_close' ? 'Done for today' : 'No more checks today';
+  const label = t.schedule === 'near_close' ? 'Close check' : 'Next check';
+  if (t.next_check) return `${label} ${fmtET(t.next_check)} (in ${duration(new Date(t.next_check) - Date.now())})`;
+  if (!S.market.is_open) {
+    return t.schedule === 'near_close'
+      ? `Close check ${S.controls.close_check_minutes} min before the close` : 'Waiting for the open';
+  }
+  return 'Done for today';
 }
 
 // Only the clock text changes every second; rebuilding would close open menus.
@@ -187,16 +201,27 @@ function renderControl() {
       btn('Run a backtest…', runBacktest, 'item', { disabled: busy('backtest') || !S.service.keys }),
       btn('Restore a snapshot…', restore, 'item'),
       btn('Revert to the original bot…', revert, 'item', { disabled: t.running, title: t.running ? 'Stop the bot first' : null }),
-      btn('Close all positions…', closeAll, 'item danger-text', { disabled: !S.service.keys })));
+      btn('Close all positions…', closeAll, 'item danger-text', { disabled: !S.service.keys }),
+      document.querySelector('meta[name="tnx-auth"]')?.content === 'password'
+        ? btn('Sign out', async () => { await fetch('/logout', { method: 'POST' }); location.href = '/login'; }, 'item') : null));
   more.addEventListener('click', (e) => { if (e.target.closest('.menu-list button')) more.open = false; });
 
+  // Watchdog: worst problems first, always with words (never colour alone).
+  const h = S.health || { level: 'ok', issues: [] };
+  const problems = h.issues.filter((i) => i.level !== 'info');
+  const healthChip = h.level === 'ok' ? statusChip('good', 'Healthy')
+    : statusChip(h.level === 'critical' ? 'critical' : 'warning',
+      `${problems.length} ${h.level === 'critical' ? 'problem' : 'warning'}${problems.length === 1 ? '' : 's'}`);
+  healthChip.title = h.issues.map((i) => `${i.level}: ${i.message}`).join('\n') || 'No problems found';
+
   const left = el('div', { class: 'ctl-status' },
-    el('div', { class: 'ctl-line' }, chip,
+    el('div', { class: 'ctl-line' }, chip, healthChip,
       t.halted ? statusChip('serious', 'Halt on · going to cash') : null,
       S.service.paper ? null : statusChip('critical', 'Live money unlocked')),
     el('div', { class: 'ctl-sub' }, el('span', { id: 'ctl-market', text: marketLine() }), t.running ? el('span', { id: 'ctl-next', text: nextLine() }) : null,
-      t.last_check ? el('span', { text: `Last check ${ago(t.last_check)}` }) : null,
-      t.failures ? el('span', { class: 'warn-text', text: `${t.failures} failed check(s)` }) : null));
+      t.last_check ? el('span', { text: `Last check ${ago(t.last_check)}` }) : null),
+    problems.length ? el('ul', { class: 'issues' }, problems.slice(0, 3).map((i) =>
+      el('li', { class: i.level === 'critical' ? 'danger-text' : 'warn-text', text: i.message }))) : null);
   const right = el('div', { class: 'ctl-actions' },
     t.running
       ? [btn('Check now', () => act(() => api('trading/check', { method: 'POST', body: {} }), 'Checking now'), 'ghost', { disabled: !S.market.is_open }),
@@ -306,8 +331,38 @@ function renderOrders() {
       el('td', { class: 'sub', text: o.bot ? 'bot' : 'manual' })))));
 }
 
+// ---------- day by day (account) ----------
+let dailyAt = 0;
+async function loadDaily(force = false) {
+  if (!S?.service.keys || (!force && Date.now() - dailyAt < 60_000)) return;
+  dailyAt = Date.now();
+  try {
+    const { days } = await api('daily?days=30');
+    const cls = (v) => (v > 0 ? 'up' : v < 0 ? 'down' : '');
+    const traded = days.filter((d) => d.orders);
+    $('#daily-sub').textContent = days.length
+      ? `Last ${days.length} trading days from Alpaca · the bot traded on ${traded.length} of them`
+      : 'No account history yet';
+    $('#daily-table').replaceChildren(
+      el('thead', {}, el('tr', {}, ['Day', 'Equity', 'Profit / loss', 'Change', 'Bot orders', 'Filled', 'Bought', 'Sold']
+        .map((h, i) => el('th', { class: i ? 'num' : '', text: h })))),
+      el('tbody', {}, days.map((d) => el('tr', {},
+        el('td', { class: 'mono', text: d.date }),
+        el('td', { class: 'num', text: money(d.equity) }),
+        el('td', { class: `num ${cls(d.profit_loss)}`, text: signedMoney(d.profit_loss) }),
+        el('td', { class: `num ${cls(d.profit_loss_pct)}`, text: pct(d.profit_loss_pct, 2, true) }),
+        el('td', { class: 'num', text: d.orders ? String(d.orders) : '' }),
+        el('td', { class: 'num', text: d.orders ? String(d.filled) : '' }),
+        el('td', { class: 'num', text: d.bought ? money(d.bought) : '' }),
+        el('td', { class: 'num', text: d.sold ? money(d.sold) : '' })))));
+  } catch (e) {
+    $('#daily-sub').textContent = `Couldn't load daily history: ${e.message}`;
+  }
+}
+
 function render() {
   if (!S) return;
+  loadDaily();
   renderControl();
   renderKpis();
   renderWatchlist();
@@ -337,7 +392,8 @@ async function pollEvents() {
       lastEvent = events.at(-1).id;
       feedItems.unshift(...events.reverse());
       renderFeed();
-      if (events.some((e) => ['control', 'fill', 'order', 'learn', 'backtest', 'strategy', 'check'].includes(e.kind))) refresh();
+      if (events.some((e) => ['control', 'fill', 'order', 'learn', 'backtest', 'strategy', 'check', 'watchdog'].includes(e.kind))) refresh();
+      if (events.some((e) => e.kind === 'fill')) loadDaily(true);
     }
   } catch { /* status poll reports outages */ }
 }

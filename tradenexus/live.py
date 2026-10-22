@@ -17,6 +17,7 @@ import pandas as pd
 from .broker import Order
 from .config import LiveControls
 from .data import Bars
+from .risk import INDEX_FUNDS
 
 # A quote older than this during market hours is treated as stale and its
 # symbol is not traded.
@@ -165,7 +166,8 @@ def plan_live_orders(
     for sym in symbols:
         price = float(prices.get(sym, float("nan")))
         held = float(positions.get(sym, 0.0))
-        weight = min(float(targets.get(sym, 0.0)), controls.max_position_pct)
+        cap = max(controls.max_position_pct, controls.max_index_pct) if sym in INDEX_FUNDS else controls.max_position_pct
+        weight = min(float(targets.get(sym, 0.0)), cap)
         if not math.isfinite(price) or price <= 0:
             skipped.append(Skip(sym, "no price"))
             continue

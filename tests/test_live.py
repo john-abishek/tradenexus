@@ -105,3 +105,19 @@ def test_controls_validation():
             LiveControls().updated(bad)
     # Saved state with junk is cleaned rather than crashing.
     assert LiveControls.from_dict({"capital_usd": "x", "min_order_usd": 50}).min_order_usd == 50
+
+
+def test_dotenv_reader(tmp_path, monkeypatch):
+    from tradenexus.config import load_dotenv
+
+    f = tmp_path / ".env"
+    f.write_text('A_KEY=abc\nB_KEY=xyz   # a comment\nC_KEY="quoted # kept"\n# D_KEY=no\nE_KEY=\nF_KEY=set\n')
+    for k in ("A_KEY", "B_KEY", "C_KEY", "D_KEY", "E_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("F_KEY", "already")
+    loaded = load_dotenv(str(f))
+    import os
+
+    assert os.environ["A_KEY"] == "abc" and os.environ["B_KEY"] == "xyz" and os.environ["C_KEY"] == "quoted # kept"
+    assert "D_KEY" not in os.environ and "E_KEY" not in os.environ and os.environ["F_KEY"] == "already"
+    assert sorted(loaded) == ["A_KEY", "B_KEY", "C_KEY"]

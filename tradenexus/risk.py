@@ -11,6 +11,9 @@ import pandas as pd
 from .config import RiskLimits
 
 
+INDEX_FUNDS = ("SPY", "QQQ", "DIA", "IWM", "MDY", "VTI", "VOO")
+
+
 def size_positions(conviction: pd.Series, vols: pd.Series, limits: RiskLimits) -> pd.Series:
     """Turn 0..1 conviction per symbol into portfolio weights.
 
@@ -18,14 +21,19 @@ def size_positions(conviction: pd.Series, vols: pd.Series, limits: RiskLimits) -
     gets a bigger position than a jumpy single stock. Weights are capped per
     symbol and in total.
     """
-    n = max(len(conviction), 1)
+    # Split the risk budget across every symbol, or (size_by_active) only across
+    # the ones the bot actually wants, so a selective bot uses its budget.
+    n = max(int((conviction > 0).sum()) if limits.size_by_active else len(conviction), 1)
     vols = vols.reindex(conviction.index)
     fallback = vols.median() if vols.notna().any() else 0.25
     vols = vols.fillna(fallback).clip(lower=0.05)
     # Treat positions as roughly 50% correlated when splitting the budget.
     per_symbol_vol = limits.target_portfolio_vol / np.sqrt(n * 0.5 + 0.5)
     raw = conviction * (per_symbol_vol / vols)
-    weights = raw.clip(upper=limits.max_position).fillna(0.0)
+    # Broad index funds are diversified on their own, so they may take more.
+    caps = pd.Series(limits.max_position, index=raw.index)
+    caps[caps.index.isin(INDEX_FUNDS)] = max(limits.max_position, limits.max_index_position)
+    weights = raw.clip(upper=caps).fillna(0.0)
     gross = weights.sum()
     if gross > limits.max_gross:
         weights *= limits.max_gross / gross

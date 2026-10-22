@@ -35,4 +35,4 @@ def test_grid_is_valid(name):
 
 def test_unknown_params_rejected():
     with pytest.raises(ValueError):
-        build({"trend": {"bogus": 1}})
+        build({"mean_reversion": {"bogus": 1}})
