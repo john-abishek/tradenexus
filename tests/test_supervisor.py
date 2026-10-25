@@ -273,6 +273,28 @@ def test_failing_price_feed_backs_off(world):
     assert waits == sorted(waits) and waits[-1] > waits[0] * 4
 
 
+def test_rejected_keys_back_off_and_say_so(world):
+    import time
+
+    sup, broker, clock = world
+
+    def rejected(settings, years):
+        raise RuntimeError("<html><head><title>401 Authorization Required</title></head></html>")
+
+    sup._load_history, sup.history_day = rejected, None
+    for _ in range(20):  # many ticks in the same second must not restart the download
+        sup.tick()
+        for _ in range(100):
+            if not sup._job_running("history"):
+                break
+            time.sleep(0.01)
+    failures = [e for e in sup.events if "History failed" in e["message"]]
+    assert len(failures) == 1 and "<html>" not in failures[0]["message"]
+    assert "rejected your API keys" in failures[0]["message"]
+    assert "keys_rejected" in [i["code"] for i in sup.health()["issues"]]
+    assert sup._due["history"] > clock.t
+
+
 def test_close_all_only_touches_the_universe(world):
     sup, broker, _ = world
     broker.held = {"SPY": 3, "TSLA": 2}
