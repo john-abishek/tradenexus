@@ -128,6 +128,70 @@ def cmd_trade(args, settings: Settings) -> int:
     return 0
 
 
+def cmd_watch(args, settings: Settings) -> int:
+    """Watch only: decide as if trading near the close, record the predictions,
+    and score earlier ones. It reads the account but never sends or cancels an
+    order, so it is safe to schedule next to anything."""
+    from .accuracy import PredictionLog
+    from .broker import AlpacaBroker, plan_orders
+    from .live import AlpacaFeed, merge_live_bars
+    from .strategies import load_plugins
+
+    load_plugins("custom_strategies")
+    store = open_store(settings)
+    state = store.load()
+    apply_risk_controls(settings.risk, state.controls)
+    broker = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, paper=True)
+    is_open = broker.market_open()
+    if not is_open and not args.force:
+        print("Market is closed; nothing to watch. Use --force to run anyway.")
+        return 0
+    account = broker.account()
+    bars = _load_bars(settings)
+    _check_fresh(bars)
+    stale: set[str] = set()
+    if is_open:
+        # Today's bar from live prices, the same way the live service builds it.
+        today = pd.Timestamp.now(tz="America/New_York").date()
+        quotes = AlpacaFeed(settings.alpaca_key, settings.alpaca_secret,
+                            os.environ.get("TRADENEXUS_FEED", "iex")).snapshots(settings.universe)
+        bars, stale = merge_live_bars(bars, quotes, today)
+    close = closes(bars)
+    day = close.index[-1].date().isoformat()
+
+    decision = decide(bars, state, settings, account.equity)
+    prices = close.iloc[-1]
+    orders = plan_orders(decision.targets, account, prices, settings.risk.min_trade)
+
+    log = PredictionLog(args.predictions)
+    log.record(day, now_iso(), "watch", {
+        s: {"price": float(prices[s]), "conviction": round(float(decision.conviction.get(s, 0.0)), 4),
+            "weight": round(float(decision.targets.get(s, 0.0)), 4)}
+        for s in settings.universe if s in prices.index and s not in stale and prices[s] > 0
+    })
+    scored = log.evaluate(close)
+
+    picks = [s for s, c in decision.conviction.sort_values(ascending=False).items() if c > 0]
+    print(f"Watch only, {day} | exposure x{decision.throttle.multiplier:.2f} "
+          f"{'; '.join(decision.throttle.reasons)}")
+    print("Picks:", ", ".join(picks) or "none")
+    for o in orders:
+        print(f"  [would place] {o.side} {o.qty} {o.symbol} ({o.reason})")
+    for h in (1, 5):
+        s = scored.get(f"h{h}") or {}
+        if s.get("predictions"):
+            print(f"Live picks, next {'day' if h == 1 else 'week'}: right {s['hit_rate'] * 100:.1f}% vs "
+                  f"{s['base_rate'] * 100:.1f}% base over {s['days']} day(s), {s['predictions']} picks")
+    report = {**_report(decision, state, account.equity, orders), "mode": "watch", "day": day,
+              "picks": picks, "stale": sorted(stale), "live_score": {k: v for k, v in scored.items() if k != "daily"}}
+    store.journal("watch", report)
+    if args.out:
+        os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump({**report, "daily": scored.get("daily", [])}, f, default=str)
+    return 0
+
+
 def cmd_learn(args, settings: Settings) -> int:
     from .tuner import tune
 
@@ -322,6 +386,13 @@ def main(argv=None) -> int:
     p.add_argument("--dry-run", action="store_true", help="plan orders but don't send them")
     p.add_argument("--force", action="store_true", help="run even if the market is closed")
     p.set_defaults(func=cmd_trade)
+
+    p = sub.add_parser("watch", help="watch only: decide near the close, record and score predictions, no orders")
+    p.add_argument("--force", action="store_true", help="run even if the market is closed")
+    p.add_argument("--predictions", default=os.environ.get("TRADENEXUS_PREDICTIONS_PATH", ".tradenexus/predictions.json"),
+                   help="file the predictions are kept in")
+    p.add_argument("--out", help="also write the report as JSON")
+    p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("learn", help="retune strategies and run the AI review")
     p.add_argument("--no-ai", action="store_true")
