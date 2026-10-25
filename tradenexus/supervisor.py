@@ -52,6 +52,23 @@ PRICE_POLL_OPEN = 5  # seconds between live price refreshes while the market is 
 PRICE_POLL_CLOSED = 60
 
 
+KEYS_REJECTED = ("Alpaca rejected your API keys (401). Paper keys stop working when the paper account "
+                 "is reset or the keys are regenerated: make new paper keys on alpaca.markets, put them in .env and restart.")
+
+
+def is_auth_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "401" in text or "unauthorized" in text.lower() or "authorization required" in text.lower()
+
+
+def describe_error(exc: Exception) -> str:
+    """A short, readable message instead of an HTML error page."""
+    if is_auth_error(exc):
+        return KEYS_REJECTED
+    text = " ".join(str(exc).split())
+    return text[:200]
+
+
 def iso(v):
     if isinstance(v, datetime):
         return v.astimezone(timezone.utc).isoformat(timespec="seconds")
@@ -197,7 +214,8 @@ class Supervisor:
             self._refresh_clock()
         is_open = bool(self.clock and self.clock["is_open"])
         today = self.ny_now().date().isoformat()
-        if self.history_day != today and not self._job_running("history"):
+        if (self.history_day != today and not self._job_running("history")
+                and now >= self._due.get("history", now)):
             self._start_job("history", self._load_history_job)
         if self.feed and now >= self._due["quotes"]:
             self._refresh_quotes(PRICE_POLL_OPEN if is_open else PRICE_POLL_CLOSED)
@@ -226,8 +244,10 @@ class Supervisor:
                         self.next_check = None
             self._due["clock"] = self._now() + timedelta(seconds=30)
             self._fails["clock"] = 0
+            self.keys_rejected = False
         except Exception as exc:
-            self._log_error_once("clock", f"Couldn't read the market clock: {exc}")
+            self._note_auth(exc)
+            self._log_error_once("clock", f"Couldn't read the market clock: {describe_error(exc)}")
             self._due["clock"] = self._now() + self._backoff("clock", 30)
 
     def _refresh_quotes(self, every: int) -> None:
@@ -238,11 +258,16 @@ class Supervisor:
                 self.quotes = quotes
                 self.quotes_at = iso(self._now())
         except Exception as exc:
-            self._log_error_once("quotes", f"Couldn't fetch live prices: {exc}")
+            self._note_auth(exc)
+            self._log_error_once("quotes", f"Couldn't fetch live prices: {describe_error(exc)}")
             self._due["quotes"] = self._now() + self._backoff("quotes", every)
             return
         self._fails["quotes"] = 0
         self._due["quotes"] = self._now() + timedelta(seconds=every)
+
+    def _note_auth(self, exc: Exception) -> None:
+        if is_auth_error(exc):
+            self.keys_rejected = True
 
     def _backoff(self, key: str, every: float) -> timedelta:
         """Wait longer after each consecutive failure (up to 5 minutes), so an
@@ -264,7 +289,8 @@ class Supervisor:
                 self.account, self.positions, self.orders_today = account, positions, orders
             self._track_fills(orders)
         except Exception as exc:
-            self._log_error_once("account", f"Couldn't read the account: {exc}")
+            self._note_auth(exc)
+            self._log_error_once("account", f"Couldn't read the account: {describe_error(exc)}")
             self._due["account"] = self._now() + self._backoff("account", every)
             return
         self._fails["account"] = 0
@@ -618,8 +644,13 @@ class Supervisor:
             except Exception as exc:
                 traceback.print_exc()
                 with self._lock:
-                    self.jobs[name].update(status="failed", finished=iso(self._now()), message=str(exc))
-                self.log("error", f"{name.capitalize()} failed: {exc}", "error")
+                    self.jobs[name].update(status="failed", finished=iso(self._now()), message=describe_error(exc))
+                self._note_auth(exc)
+                if name == "history":  # retried from tick(): wait longer each time, log it once
+                    self._due["history"] = self._now() + self._backoff("history", 30)
+                    self._log_error_once("history", f"History failed: {describe_error(exc)}")
+                else:
+                    self.log("error", f"{name.capitalize()} failed: {describe_error(exc)}", "error")
 
         threading.Thread(target=wrapper, name=f"job-{name}", daemon=True).start()
 
@@ -637,6 +668,7 @@ class Supervisor:
             raise RuntimeError("no daily bars returned")
         with self._lock:
             self.history, self.history_day = bars, today
+        self._fails["history"] = 0
         last = max(b.index[-1] for b in bars.values()).date()
         msg = f"Loaded daily history for {len(bars)} symbols through {last}."
         self.log("info", msg, "data")
@@ -1064,6 +1096,8 @@ class Supervisor:
             is_open = bool(self.clock and self.clock["is_open"])
             if not self.has_keys:
                 add("critical", "no_keys", "No Alpaca keys: add them to .env and restart.")
+            elif getattr(self, "keys_rejected", False):
+                add("critical", "keys_rejected", KEYS_REJECTED)
             else:
                 a = age_min("clock")
                 if a is None or a > 3:
