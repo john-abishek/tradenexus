@@ -80,3 +80,31 @@ def test_resume_resets_peak(monkeypatch, tmp_path):
     (tmp_path / "state.json").write_text(json.dumps({"peak_equity": 100.0, "last_equity": 75.0}))
     assert cli.main(["resume"]) == 0
     assert json.loads((tmp_path / "state.json").read_text())["peak_equity"] == 75.0
+
+
+def test_watch_records_predictions_and_never_touches_orders(monkeypatch, tmp_path):
+    import tradenexus.live as live_mod
+
+    _setup(monkeypatch, tmp_path)
+    FakeBroker.submitted = []
+    cancelled = []
+    monkeypatch.setattr(FakeBroker, "cancel_open_orders", lambda self: cancelled.append(1) or 0, raising=False)
+
+    class NoFeed:
+        def __init__(self, *a, **k):
+            pass
+
+        def snapshots(self, symbols):
+            return {}
+
+    monkeypatch.setattr(live_mod, "AlpacaFeed", NoFeed)
+    preds = tmp_path / "predictions.json"
+    out = tmp_path / "watch.json"
+    assert cli.main(["watch", "--predictions", str(preds), "--out", str(out)]) == 0
+    assert FakeBroker.submitted == [] and cancelled == []
+    days = json.loads(preds.read_text())
+    assert len(days) == 1 and next(iter(days.values()))["mode"] == "watch"
+    report = json.loads(out.read_text())
+    assert report["mode"] == "watch"
+    journal = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
+    assert journal[-1]["kind"] == "watch"
