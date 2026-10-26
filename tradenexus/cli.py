@@ -141,6 +141,14 @@ def cmd_watch(args, settings: Settings) -> int:
     store = open_store(settings)
     state = store.load()
     apply_risk_controls(settings.risk, state.controls)
+    # On a fresh cloud machine the prediction log lives in the store, not on disk.
+    shared = hasattr(store, "load_doc")
+    log = PredictionLog(args.predictions)
+    if shared:
+        log.days = store.load_doc("predictions") or {}
+    if args.once and pd.Timestamp.now(tz="America/New_York").date().isoformat() in log.days:
+        print("Today's predictions are already recorded; nothing to do.")
+        return 0
     broker = AlpacaBroker(settings.alpaca_key, settings.alpaca_secret, paper=True)
     is_open = broker.market_open()
     if not is_open and not args.force:
@@ -163,12 +171,13 @@ def cmd_watch(args, settings: Settings) -> int:
     prices = close.iloc[-1]
     orders = plan_orders(decision.targets, account, prices, settings.risk.min_trade)
 
-    log = PredictionLog(args.predictions)
     log.record(day, now_iso(), "watch", {
         s: {"price": float(prices[s]), "conviction": round(float(decision.conviction.get(s, 0.0)), 4),
             "weight": round(float(decision.targets.get(s, 0.0)), 4)}
         for s in settings.universe if s in prices.index and s not in stale and prices[s] > 0
     })
+    if shared:
+        store.save_doc("predictions", log.days)
     scored = log.evaluate(close)
 
     picks = [s for s, c in decision.conviction.sort_values(ascending=False).items() if c > 0]
@@ -392,6 +401,7 @@ def main(argv=None) -> int:
     p.add_argument("--predictions", default=os.environ.get("TRADENEXUS_PREDICTIONS_PATH", ".tradenexus/predictions.json"),
                    help="file the predictions are kept in")
     p.add_argument("--out", help="also write the report as JSON")
+    p.add_argument("--once", action="store_true", help="skip if today's predictions are already recorded")
     p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("learn", help="retune strategies and run the AI review")

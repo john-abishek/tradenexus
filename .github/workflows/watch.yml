@@ -1,0 +1,85 @@
+# Watch only, on GitHub: every trading day near the close, record the bot's
+# picks in Supabase and score earlier ones. It reads the account but never
+# sends or cancels an order. Needs ALPACA_API_KEY, ALPACA_SECRET_KEY,
+# SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in the "api" environment.
+name: Watch only
+
+on:
+  schedule:
+    # GitHub schedules are UTC and often start late, so try every 15 minutes
+    # through the afternoon; the job only works between 3:25 and 4:15pm New
+    # York (summer or winter) and only once a day.
+    - cron: "*/15 19-21 * * 1-5"
+    # Tue-Sat 01:00 UTC: nightly retune after the US close.
+    - cron: "0 1 * * 2-6"
+  workflow_dispatch:
+    inputs:
+      command:
+        description: "watch (near the close), watch --force (now, even if closed), or learn"
+        default: "watch --force"
+
+concurrency:
+  group: watch-only
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    environment: api
+    timeout-minutes: 20
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+    steps:
+      - name: Pick command
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          REQUESTED: ${{ inputs.command }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "::error::Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to the api environment, or every run starts from scratch."
+            exit 1
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            cmd="$REQUESTED"
+          elif [ "$SCHEDULE" = "0 1 * * 2-6" ]; then
+            cmd="learn --no-ai"
+          else
+            now=$(TZ=America/New_York date +%H%M)
+            if [ "$now" -lt 1525 ] || [ "$now" -gt 1615 ]; then
+              echo "It's $now in New York; outside the 15:25-16:15 window."
+              echo "cmd=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # After 4pm the market is closed: record at the close instead.
+            if [ "$now" -ge 1600 ]; then cmd="watch --once --force"; else cmd="watch --once"; fi
+          fi
+          case "$cmd" in
+            "watch"|"watch --force"|"watch --once"|"watch --once --force"|"learn --no-ai"|"learn") ;;
+            *) echo "Unknown command: $cmd"; exit 1 ;;
+          esac
+          echo "cmd=$cmd" >> "$GITHUB_OUTPUT"
+      - if: steps.pick.outputs.cmd != ''
+        uses: actions/checkout@v4
+      - if: steps.pick.outputs.cmd != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - if: steps.pick.outputs.cmd != ''
+        run: pip install -e .
+      - if: steps.pick.outputs.cmd != ''
+        name: Run
+        env:
+          CMD: ${{ steps.pick.outputs.cmd }}
+        run: |
+          set -o pipefail
+          if [ "${CMD%% *}" = "watch" ]; then
+            python -m tradenexus $CMD --out report.json | tee result.txt
+          else
+            python -m tradenexus $CMD | tee result.txt
+          fi
+          { echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

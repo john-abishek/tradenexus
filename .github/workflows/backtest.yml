@@ -15,6 +15,7 @@ on:
 jobs:
   backtest:
     runs-on: ubuntu-latest
+    environment: api
     timeout-minutes: 60
     env:
       ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
