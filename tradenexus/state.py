@@ -124,6 +124,22 @@ class SupabaseStore:
         )
         r.raise_for_status()
 
+    def load_doc(self, name: str):
+        """A named JSON document kept next to the state (e.g. the prediction log)."""
+        r = self.http.get(f"{self.base}/bot_state", params={"id": f"eq.{name}", "select": "state"}, timeout=30)
+        r.raise_for_status()
+        rows = r.json()
+        return rows[0]["state"] if rows else None
+
+    def save_doc(self, name: str, data) -> None:
+        r = self.http.post(
+            f"{self.base}/bot_state",
+            headers={"Prefer": "resolution=merge-duplicates"},
+            data=json.dumps({"id": name, "state": data, "updated_at": now_iso()}, default=str),
+            timeout=30,
+        )
+        r.raise_for_status()
+
     def recent(self, limit: int = 100) -> list[dict]:
         r = self.http.get(f"{self.base}/bot_journal",
                           params={"select": "at,kind,payload", "order": "at.desc", "limit": str(limit)}, timeout=30)

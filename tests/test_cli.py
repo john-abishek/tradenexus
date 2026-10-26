@@ -108,3 +108,52 @@ def test_watch_records_predictions_and_never_touches_orders(monkeypatch, tmp_pat
     assert report["mode"] == "watch"
     journal = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text().splitlines()]
     assert journal[-1]["kind"] == "watch"
+
+
+def test_watch_keeps_predictions_in_a_shared_store(monkeypatch, tmp_path):
+    import pandas as pd
+
+    import tradenexus.live as live_mod
+    from tradenexus.state import BotState
+
+    _setup(monkeypatch, tmp_path)
+
+    class NoFeed:
+        def __init__(self, *a, **k):
+            pass
+
+        def snapshots(self, symbols):
+            return {}
+
+    class CloudStore:  # stands in for Supabase: nothing survives on disk
+        docs = {"predictions": {"2020-01-02": {"at": "x", "mode": "watch", "symbols": {}}}}
+        journaled = []
+
+        def load(self):
+            return BotState()
+
+        def save(self, state):
+            pass
+
+        def journal(self, kind, payload):
+            self.journaled.append(kind)
+
+        def load_doc(self, name):
+            return self.docs.get(name)
+
+        def save_doc(self, name, data):
+            self.docs[name] = json.loads(json.dumps(data))
+
+    monkeypatch.setattr(live_mod, "AlpacaFeed", NoFeed)
+    monkeypatch.setattr(cli, "open_store", lambda settings: CloudStore())
+    preds = tmp_path / "fresh" / "predictions.json"
+    assert cli.main(["watch", "--once", "--predictions", str(preds)]) == 0
+    days = CloudStore.docs["predictions"]
+    assert "2020-01-02" in days and len(days) == 2  # earlier days kept, today added
+    assert CloudStore.journaled == ["watch"]
+
+    # A second scheduled run the same day does nothing.
+    today = pd.Timestamp.now(tz="America/New_York").date().isoformat()
+    days[today] = days.pop(max(k for k in days if k != "2020-01-02"))
+    assert cli.main(["watch", "--once", "--predictions", str(preds)]) == 0
+    assert CloudStore.journaled == ["watch"]
